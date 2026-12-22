@@ -37,6 +37,13 @@ class SimWorld : public World {
         uint64_t rd = 0, rd_zero = 0, wr = 0, l3_to_l3 = 0;
     };
     const L3Bytes& l3_bytes() const { return l3_bytes_; }
+    // TCDM traffic in bytes (MEMSIM_TCDM_BYTES, docs/memsim.md): port[osCore << 2 | suCore << 1 | isCore][port], the
+    // TCDM side of the DMA, and the accesses of ports the RTL AGU does not start (zero outer bound).
+    struct TcdmBytes {
+        uint64_t port[8][N_PORTS] = {{0}};
+        uint64_t dma_rd = 0, dma_wr = 0, idle_cfg = 0;
+    };
+    const TcdmBytes& tcdm_bytes() const { return tcdm_bytes_; }
 
     // ---- SNAX CSR window ----
     void snax_write(uint32_t csr, uint32_t val, uint64_t at) override;
@@ -145,6 +152,7 @@ class SimWorld : public World {
     SimbacoreCfg cfg_;
     uint32_t dma_txid_ = 0;
     L3Bytes l3_bytes_;
+    TcdmBytes tcdm_bytes_;
     std::unordered_set<uint32_t> l3_written_;  // 64 B lines of L3 a DMA has written
 
     // ---- accelerator timing state (per invocation) ----

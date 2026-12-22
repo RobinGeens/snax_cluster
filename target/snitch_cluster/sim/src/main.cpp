@@ -157,6 +157,20 @@ int main(int argc, char** argv) {
                      (unsigned long long)b.rd, (unsigned long long)b.rd_zero, (unsigned long long)b.wr,
                      (unsigned long long)b.l3_to_l3);
     }
+    if (std::getenv("MEMSIM_TCDM_BYTES")) {
+        const SimWorld::TcdmBytes& b = world.tcdm_bytes();
+        std::fprintf(stderr, "memsim: TCDM bytes: DMA read %llu, DMA write %llu, idle config %llu\n",
+                     (unsigned long long)b.dma_rd, (unsigned long long)b.dma_wr, (unsigned long long)b.idle_cfg);
+        for (int u = 0; u < 8; u++) {  // one line per enabled-unit set (osCore, suCore, isCore) that moved data
+            uint64_t sum = 0;
+            for (int p = 0; p < N_PORTS; p++) sum += b.port[u][p];
+            if (!sum) continue;
+            std::fprintf(stderr, "memsim: TCDM bytes units %d%d%d, ports R0..R13 W0..W3:", (u >> 2) & 1, (u >> 1) & 1,
+                         u & 1);
+            for (int p = 0; p < N_PORTS; p++) std::fprintf(stderr, " %llu", (unsigned long long)b.port[u][p]);
+            std::fprintf(stderr, "\n");
+        }
+    }
 
     // PASS/FAIL terminator (mirrors tb_bin.sv so batch_run_report.py scrapes it
     // identically to a vsim log).

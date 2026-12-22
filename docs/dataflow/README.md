@@ -61,6 +61,7 @@ for the exact streamer/CSR programming see the program sources.
 | `main` | Mamba block, P1 → P2, un-tiled | [4](04_mamba_main.md) |
 | `main-full` | `main` with full-size params | [4](04_mamba_main.md) |
 | `main-tiled` | Both P dInner-tiled (`x`/`z`/`y` staged via L3) | [4](04_mamba_main.md) |
+| `main-tiled-unfused` | `main-tiled` without layer fusion: P2 as three passes (OS-core, Switch-core and SUC, IS-core) over all tiles, `z` and `y` through L3 | [4](04_mamba_main.md) |
 | `main-tiled-oscore` | `main-tiled` + async L-tiling of `oscore_in` (input ring) | [4](04_mamba_main.md) · [9](09_async_tiling.md) |
 | `main-tiled-iscore` | `main-tiled` + async L-tiling of the IS-core output psum of P1 (P2 is still in full) | [9](09_async_tiling.md) |
 | `P1-tiled-D` | P1 alone, dInner-tiled | [4](04_mamba_main.md) |

@@ -787,14 +787,14 @@
         {
             app: isgemm-tiled
             params: [
-                {
+                {  // stage-D DFT / IDFT as one GEMM: the DFT matrix times the tokens x channels data, unpadded (the stage's 49 tokens as 48, as rms D and einfft D)
                     name: fft D
                     model: Simba-S IN
                     force: false
-                    dim0: 48
-                    dim1: 480 // 448 (K) -> mult of 24
-                    dim2: 896
-                    nb_tiles: 10
+                    dim0: 96 // 48 frequencies x (re, im)
+                    dim1: 48 // tokens (reduction)
+                    dim2: 448 // channels
+                    nb_tiles: 1
                 }
             ]
         }
@@ -955,14 +955,14 @@
         {
             app: isgemm-tiled
             params: [
-                {  // RERUN of row 29: row 29 ran at dim2 = 528; the DFT GEMM writes real and imaginary parts, so dim2 = 2 x 512 (Simba-S: 2 x 448 = 896); replaces the dim2: 528 entry, Simba-B's fft D reuses it
+                {  // stage-D DFT / IDFT as one GEMM: the DFT matrix times the tokens x channels data, unpadded (the stage's 49 tokens as 48, as main D, rms D and einfft D); Simba-B's fft D reuses it
                     name: fft D
                     model: Simba-L IN
                     force: false
-                    dim0: 48
-                    dim1: 528
-                    dim2: 1024
-                    nb_tiles: 11
+                    dim0: 96 // 48 frequencies x (re, im)
+                    dim1: 48 // tokens (reduction)
+                    dim2: 512 // channels
+                    nb_tiles: 1
                 }
             ]
         }
@@ -1457,13 +1457,13 @@
                     nb_l_tiles: 7
                     a_stationary: 0
                 }
-                {
+                {  // stage-D DFT / IDFT as one GEMM (as isgemm-tiled fft D); Simba-B's fft D reuses it
                     name: fft D
                     model: Simba-L IN
                     force: false
-                    dim0: 48
-                    dim1: 512
-                    dim2: 1032 // 1024 -> mult of 24
+                    dim0: 96 // 48 frequencies x (re, im)
+                    dim1: 48 // tokens (reduction)
+                    dim2: 528 // 512 channels -> mult of 24
                     nb_tiles: 4
                     nb_l_tiles: 1
                     a_stationary: 1
@@ -1523,13 +1523,13 @@
                     nb_l_tiles: 7
                     a_stationary: 0
                 }
-                {
+                {  // stage-D DFT / IDFT as one GEMM (as isgemm-tiled fft D)
                     name: fft D
                     model: Simba-S IN
                     force: false
-                    dim0: 48
-                    dim1: 448
-                    dim2: 912 // 896 -> mult of 24
+                    dim0: 96 // 48 frequencies x (re, im)
+                    dim1: 48 // tokens (reduction)
+                    dim2: 456 // 448 channels -> mult of 24
                     nb_tiles: 4
                     nb_l_tiles: 1
                     a_stationary: 1

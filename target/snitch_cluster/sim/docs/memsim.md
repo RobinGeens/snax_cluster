@@ -405,6 +405,11 @@ python sim/plot_timeline.py sw/apps/<app>/build/<app>.elf                    # r
   `MEMSIM_BANKHIST` — per-bank contention histogram.
 - `MEMSIM_L3_BYTES` — DMA bytes read from and written to L3; reads of all-zero data the program never wrote (zero
   inits) are reported apart.
+- `MEMSIM_TCDM_BYTES` — TCDM bytes, counted from the streamer configuration the program writes (functional, not the
+  timing model): per port R0..R13/W0..W3, the AGU's accesses x lanes x 8 B, where a reader whose innermost stride is 0
+  reads once and replays (as `Reader.scala` does), one line per set of cores the MODE enables (osCore, suCore, isCore;
+  `000` = SIMD); plus the TCDM side of every DMA copy. Ports with a zero outer bound (the RTL AGU does not start them)
+  are reported apart as `idle config`.
 - `MEMSIM_SHOW_APP_CHECK` — un-suppress the app's FP `check_result`.
 - `MEMSIM_DATAPATH` — FP32 datapath vs goldens (non-tiled `main`).
 - `MEMSIM_LAYOUT_FAULT` — audit liveness self-test.

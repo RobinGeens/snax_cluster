@@ -159,6 +159,32 @@ DMA-tile size against kernel-launch overhead.
   (`M33_PHASE2_NO_ISCORE`, already used by `p2-carry`) + IS-core-only
   kernel calls. Frees the `L*dModel*2` buffer.
 
+## `main-tiled-unfused`
+
+`main-tiled` without layer fusion, for the fusion ablation. Phase 1, the
+tensors, the tiling, the TCDM slots and the streamer bounds are those of
+`main-tiled` (the data generator and its sbt cache are shared). Phase 2 runs
+its three stages one after another, each as a pass over all `nb_tiles`
+tiles:
+
+| Pass | Mode                                            | Cores                 | Ports on                | Tile in from L3 | Tile out to L3 |
+|------|-------------------------------------------------|-----------------------|-------------------------|-----------------|----------------|
+| `0`  | `M3_OSGEMM`                                     | OS-core               | R0, R1, W0              | -               | `z`            |
+| `1`  | `M27_SUC_ONLY`                                  | Switch-core and SUC   | R2-R10, W2              | `x`, `z`        | `y`            |
+| `2`  | `M5_ISGEMM_NO_REQUANT`, last tile `M4_ISGEMM`   | IS-core               | R11-R13, W3             | `y`             | -              |
+
+Each pass pipelines like Phase 1 over the two ping-pong slots: the DM core
+loads tile `i` (weights and the L3 inputs), the kernel runs tile `i-1`, and
+the DM core spills the output tile `i-2` to L3. The other passes' ports are
+off (zero outer temporal bound). The delayed readers R10 and R11 are released
+at START, because their tile is complete in TCDM before the launch.
+
+`z` and `y` thus make a round trip through L3 per tile, which `main-tiled`
+avoids: there, the cores consume them from TCDM within the skewed launches,
+and the spills to L3 only serve the verification. The program prints the
+SimbaCore cycles of each pass (`Simbacore Phase2 passes`) next to the Phase 1
+and Phase 2 sums.
+
 
 ## Phase / core isolation apps
 
