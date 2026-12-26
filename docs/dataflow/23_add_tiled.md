@@ -37,3 +37,12 @@ group R7 reads in the same cycle.
 
 Per tile the DMA moves three tiles (two in, one out) against one SIMD pass over one tile, so the
 kernel is DMA-bound.
+
+## More than two inputs
+
+`nb_in` (2 to 4, default 2) sums that many tensors in one program: `out = ((a + b) + c) + d`, the
+SegFormer-head sum of the four upsampled stage outputs. Each further operand has its own slot pair and
+adds one `SIMD_ADD_FP8` pass per tile that accumulates in place in the `a` slot, so the partial sums
+never go to L3: per tile the DMA moves `nb_in` tiles in and one out. The generator has two operands
+only; `c` and `d` are rotations of `b` and `a`, and the golden of the chained sum comes from
+`fp8_ref.py`, an exact FP8 round-to-nearest-even add that reproduces the generator's two-input golden.

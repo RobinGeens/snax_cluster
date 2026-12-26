@@ -100,6 +100,12 @@ Saves 2 CSR writes (the two DELAYED_START clears), 0 poll loops per tile vs the
 library function.  Combine with CSR preloading (section 1) by inserting the
 preload writes between the de-assert and the BUSY poll.
 
+The two START writes must execute back to back: when the SimbaCore START lands
+several cycles after the streamer START (an instruction-fetch refill between
+the two, seen when the second write starts a new 32-byte fetch line), the launch
+never completes and `STREAMER_BUSY` stays high. `_set_streamer_start()` therefore
+aligns itself to 8 bytes, which keeps the pair inside one fetch line.
+
 ---
 
 ## 4. DMA / compute overlap

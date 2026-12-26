@@ -37,6 +37,12 @@ when the launch starts and the R10 gate reader is released at START (no safe-to-
 Because the state serialises the L-tiles, Phase A runs at the SUC rate with the osCore hidden underneath,
 and `BC` is fetched from L3 only **once**.
 
+**Phase A only (`out_proj: 0`).** The program stops after Phase A and `y` is its output: the input
+projection and the SUC of a block in one program, with `z` never leaving TCDM. This replaces a separate
+input-projection GEMM (which writes `z` to L3) followed by [suc-carry](13_suc_carry.md) (which reads it
+back), and it has no Phase-B footprint, so it fits wherever the resident osCore weight fits. The output
+projection then runs as its own GEMM program.
+
 **Phase B: output projection, K-tiled.** `out = y · iscore_weight (+ bias)` is an `ISGEMM` reducing over
 `dInner`. Following [isgemm-tiled](02_iscore_kernels.md), the `out` psum stays **full-resident** in TCDM and
 accumulates in place while `y` and the weight are streamed one contiguous `K`-tile (a `dInner` slice — `K`

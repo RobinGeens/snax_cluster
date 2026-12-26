@@ -5,8 +5,9 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# Element-wise FP8 add out = a + b, nb_tiles tiles of numElem elements that the C side double-buffers
-# through TCDM. Golden data: the SIMD generator's FP8 add over one tile, which every tile reuses.
+# Element-wise FP8 sum of nb_in tensors, nb_tiles tiles of numElem elements that the C side double-buffers
+# through TCDM. Golden data: the SIMD generator's FP8 add over one tile, which every tile reuses; operands
+# beyond the second are rotations of a and b, with the chained sum from fp8_ref.
 # Design: docs/dataflow/23_add_tiled.md
 
 import pathlib
@@ -55,6 +56,8 @@ class DataGenerator(DataGeneratorBase):
 
         N = self.kwargs["numElem"]
         nb_tiles = self.kwargs["nb_tiles"]
+        nb_in = self.kwargs.get("nb_in", 2)
+        assert 2 <= nb_in <= 4, "nb_in must be 2, 3 or 4"
         lanes = self.kwargs["simdLanes_fp8"]
         beat = 2 * self.kwargs["suc_serial_width_BC"] // 8  # bytes per SIMD beat
         assert lanes * FP8 // 8 == beat, "one beat must hold all FP8 lanes"
@@ -73,6 +76,25 @@ class DataGenerator(DataGeneratorBase):
         tests = {"out": N}
 
         self.build_mode(mode_id, streamers, scalars=scalars, test_data=test_data, tests=tests)
+
+        # Operand table (b, c, d) and the golden of the chained sum ((a + b) + c) + d
+        operands = [f"M{mode_id}_in_b_fp8"]
+        golden = f"M{mode_id}_add_out_fp8"
+        if nb_in > 2:
+            import fp8_ref  # type: ignore[import]
+
+            acc = self._read_data_int(f"M{mode_id}_add_out_fp8.bin")
+            for name, src, rot in (("c", "b", N // 2), ("d", "a", N // 4))[: nb_in - 2]:
+                data = self._read_data_int(f"M{mode_id}_in_{src}_fp8.bin")
+                data = data[rot:] + data[:rot]
+                self.format_vector("uint8_t", f"M{mode_id}_in_{name}_fp8", data)
+                operands.append(f"M{mode_id}_in_{name}_fp8")
+                acc = [fp8_ref.add(x, y) for x, y in zip(acc, data)]
+            golden = f"M{mode_id}_sum_out_fp8"
+            self.format_vector("uint8_t", golden, acc)
+        self.lines_data.append(f"static const uint8_t* const M{mode_id}_operands[] = {{{', '.join(operands)}}};")
+        self.lines_data.append(f"#define M{mode_id}_golden {golden}")
+        self.lines_data.append(f"#define ADD_NB_OPERANDS {nb_in - 1}")
 
 
 if __name__ == "__main__":

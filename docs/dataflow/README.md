@@ -90,7 +90,7 @@ for the exact streamer/CSR programming see the program sources.
 | `einfft` | Un-tiled 2-layer EinFFT MLP (OS-core matmuls + SIMD fuse) | [6](06_einfft_mlp.md) |
 | `einfft-tiled` | Same, OS-core **N-axis** tiled (per-tile SIMD fuse) | [6](06_einfft_mlp.md) |
 | `einfft-tiled-is-osgemm` | Splits the 4 matmuls by complex side across OS + IS cores (`IS_OSGEMM`) | [6](06_einfft_mlp.md#69-dual-core-variant-einfft-tiled-is-osgemm) |
-| `einfft-double-conflictfree` | Same, with the skip-128 bank partition (OS real side → banks 0-15, IS imag side → banks 16-31) so the two cores' GEMM streamers never collide | [20](20_double_gemm_conflict_free.md#the-same-partition-applied-to-einfft-mlp) |
+| `einfft-double-conflictfree` | Same, with the skip-128 bank partition (OS real side → banks 0-15, IS imag side → banks 16-31) so the two cores' GEMM streamers never collide, and all four matmuls of a branch in one launch; runs `dModel=96` | [20](20_double_gemm_conflict_free.md#the-same-partition-applied-to-einfft-mlp) |
 
 ### VMamba SS2D
 

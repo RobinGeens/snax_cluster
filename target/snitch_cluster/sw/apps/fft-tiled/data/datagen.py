@@ -40,12 +40,17 @@ class DataGenerator(DataGeneratorBase):
         self.build_data()
         self._run_memory_model()
 
-    def _run_memory_model(self):
+    @staticmethod
+    def _memory_model():
         import importlib.util
         app_dir = os.path.dirname(os.path.abspath(__file__))
         spec = importlib.util.spec_from_file_location("memory_model", os.path.join(app_dir, "memory_model.py"))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        return mod, app_dir
+
+    def _run_memory_model(self):
+        mod, app_dir = self._memory_model()
         from memory_model_base import run_model_from_datagen
         comment = run_model_from_datagen(mod.build_report, app_dir)
         self.lines_params.append(comment)
@@ -80,7 +85,6 @@ class DataGenerator(DataGeneratorBase):
         K_2 = 2 * L2_padded // dInnerUnroll
         assert K_2 % nb_tiles_B == 0, f"K_2 ({K_2}) must be divisible by nb_tiles_B ({nb_tiles_B})"
         K_2_t = K_2 // nb_tiles_B  # K macros per Phase B tile invocation
-        dInner_2_tile = K_2_t * dInnerUnroll  # K elements per Phase B tile invocation
         N_1 = dModel * L2
         N_2 = dModel * L1
         N_1_tile = dModel * L2_tile  # Phase A: GEMM N axis per tile
@@ -103,14 +107,14 @@ class DataGenerator(DataGeneratorBase):
         # ---- Streamer bounds (per tile) ----
         # Phase A: N-axis tiled (dModel) — psum_p1 uses N_1_tile.
         # Phase B: K-axis tiled (dInner) — psum_p2 uses FULL M*N output, K_2_t outer K per tile.
-        psum_p1_tile = ([M_1 * N_1_tile, K_1], [cd_array_width // 8, 0])
-        psum_p2_ktile = ([M_2 * N_2, K_2_t], [cd_array_width // 8, 0])
-        # Phase B opens its accumulation with a K=1 head launch whose R13 reads one 64 B zero
-        # block (base and stride 0 overridden by the program) instead of a zero-filled psum; the
-        # K-tile's remaining K_2_t-1 steps follow as a tail launch reading the psum.
-        K_2_tail = max(K_2_t - 1, 1)
+        # Partition 1 runs one K-step per launch: the first reads its psum from the zero block,
+        # the last requantises into re/im quarters p1_q_stride apart (different banks for the
+        # CMul's R7) and stops W3 after the last real beat (no zero pad).
+        psum_p1_tile = ([M_1 * N_1_tile, 1], [cd_array_width // 8, 0])
+        p1_q_stride = L * dModel_tile * FP8 // 8 + 32
+        assert M_1 * N_1_tile * cd_array_width // 8 // 4 == L * dModel_tile * FP8 // 8
+        # Partition 2 also runs one K-step per launch (first from the zero block, last truncated).
         psum_p2_head = ([M_2 * N_2, 1], [cd_array_width // 8, 0])
-        psum_p2_tail = ([M_2 * N_2, K_2_tail], [cd_array_width // 8, 0])
         weight2_kmacro_bytes = (2 * L2 * 2 * L2_padded * FP8 // 8) // K_2
         had_reord_kmacro_bytes = downsized_N_2 * b_in_width // 8
         # Phase A spill: the fused CMul write lays the tile out in flattenB order (K-tile-major
@@ -119,16 +123,19 @@ class DataGenerator(DataGeneratorBase):
         spill_chunk = dModel_tile * L1 * seqLenUnroll * FP8 // 8
         spill_l3_kstride = dModel * L1 * seqLenUnroll * FP8 // 8
 
+        plan = self._memory_model()[0].plan(self.kwargs)
+        direct = plan["direct"]
+
         streamers = {
             #
             # Step 1: partition 1 (Phase A, tiled along L2)
             #
             "R11_1": (  # iscore A: weight1 (FULL, address fixed across tiles)
-                [2 * L1 * L1_padded * FP8 // iscore_serial_width],
+                [2 * L1 * L1_padded * FP8 // iscore_serial_width // K_1],
                 [iscore_serial_width // 8],
             ),
-            "R12_1": (  # iscore B: in tile slot in TCDM (= length_in_tile bytes)
-                [downsized_N_1_tile, M_1, K_1],
+            "R12_1": (  # iscore B: one K-step of the in tile slot in TCDM
+                [downsized_N_1_tile, M_1, 1],
                 [
                     b_in_width // 8,
                     0,
@@ -137,6 +144,7 @@ class DataGenerator(DataGeneratorBase):
             ),
             "R13_1": psum_p1_tile,
             "W3_1": psum_p1_tile,
+            "W3_1F": ([M_1 * N_1_tile // 4, 2], [cd_array_width // 8, p1_q_stride]),
             #
             # Step 2: hadamard (Phase A, tiled). Operates on per-tile L_tile_a sequence positions.
             #
@@ -161,7 +169,7 @@ class DataGenerator(DataGeneratorBase):
                     # spatial[0]: the 2 banks read in parallel are one seqLenUnroll-sized
                     # matrix apart, NOT L1 apart — these coincide only for L1==seqLenUnroll.
                     seqLenUnroll * BANK_BYTES,
-                    L * dModel_tile * FP8 // 8,  # spatial[1]: re/im split (= tile re region size)
+                    p1_q_stride,  # spatial[1]: re/im split
                 ],
             ),
             "R13_2": (  # twiddles — un-tiled storage, broadcast across dModel_tile.
@@ -177,38 +185,20 @@ class DataGenerator(DataGeneratorBase):
                 # d) lands at block ((k2g*dModel_tile + d)*L1 + m). spatial[0] = re/im
                 # half-beat, spatial[1] = tile-local re/im region offset.
                 [nk_2, seqLenUnroll, L1 // seqLenUnroll, dModel_tile],
-                [spill_chunk, seqLenUnroll, seqLenUnroll * seqLenUnroll, L1 * seqLenUnroll],
+                # direct: k2-groups one K-step apart, i.e. the final partition-2 layout
+                [spill_l3_kstride if direct else spill_chunk, seqLenUnroll, seqLenUnroll * seqLenUnroll,
+                 L1 * seqLenUnroll],
                 [BANK_BYTES, L * dModel_tile * FP8 // 8],
             ),
             #
-            # Step 3: partition 2 (Phase B, K-AXIS tiled, accumulating in place).
+            # Step 3: partition 2 (Phase B), one K-step per launch accumulating in place.
             #
-            "R11_3": (  # iscore A (weight2) — PER-TILE slice (K-major, contiguous per tile)
-                [(2 * L2 * 2 * L2_padded * FP8 // iscore_serial_width) // nb_tiles_B],
-                [iscore_serial_width // 8],
-            ),
-            "R12_3": (  # iscore B (hadamard_reordered) — PER-TILE K-slice
-                [downsized_N_2, M_2, K_2_t],
-                [
-                    b_in_width // 8,
-                    0,
-                    downsized_N_2 * b_in_width // 8,  # K-macro stride (only fires if K_2_t > 1)
-                ],
-            ),
-            "R13_3": psum_p2_ktile,  # FULL output, accumulates
-            "W3_3": psum_p2_ktile,
-            # K-tile 0 head (K=1, psum from the zero block) and tail (K_2_t-1 steps, if any).
             "R11_3H": ([(2 * L2 * 2 * L2_padded * FP8 // iscore_serial_width) // K_2], [iscore_serial_width // 8]),
             "R12_3H": ([downsized_N_2, M_2, 1], [b_in_width // 8, 0, downsized_N_2 * b_in_width // 8]),
             "R13_3H": psum_p2_head,
             "W3_3H": psum_p2_head,
-            "R11_3T": (
-                [(2 * L2 * 2 * L2_padded * FP8 // iscore_serial_width) // K_2 * K_2_tail],
-                [iscore_serial_width // 8],
-            ),
-            "R12_3T": ([downsized_N_2, M_2, K_2_tail], [b_in_width // 8, 0, downsized_N_2 * b_in_width // 8]),
-            "R13_3T": psum_p2_tail,
-            "W3_3T": psum_p2_tail,
+            # Requantising K=1 launch, W3 stopped after the last real beat.
+            "W3_3F": ([M_2 * N_2 // 2, 1], [cd_array_width // 8, 0]),
         }
 
         # ---------- Buffer sizes ------------------------------------------------
@@ -264,11 +254,22 @@ class DataGenerator(DataGeneratorBase):
         ]
         lengths, deltas = self._collect_lengths_and_deltas(specs)
 
+        assert plan["p1_slot"] == (len_partition1_out_tile if K_1 > 1 else 0) + 2 * p1_q_stride
         tile_scalars = {
             "L2_tile": L2_tile,
             "dModel_tile": dModel_tile,
             "L_tile_a": L_tile_a,
             "N_1_tile": N_1_tile,
+            "K_1": K_1,
+            "weight1_kmacro_bytes": (2 * L1 * L1_padded * FP8 // 8) // K_1,
+            "in_kmacro_bytes": downsized_N_1_tile * b_in_width // 8,
+            # partition-1 slot: [psum (only when K_1 > 1) | re quarter | im quarter]
+            "p1_out_off": len_partition1_out_tile if K_1 > 1 else 0,
+            "p1_slot_bytes": plan["p1_slot"],
+            "direct": direct,
+            "resident": plan["resident"],
+            "K_2": K_2,
+            "stale_beats": 5,
             "length_in_tile": len_in_tile,
             "length_partition1_out_tile": len_partition1_out_tile,
             "length_hadamard_reordered_tile": len_hadamard_reordered_tile,
@@ -281,9 +282,7 @@ class DataGenerator(DataGeneratorBase):
             "spill_chunk": spill_chunk,
             "spill_l3_kstride": spill_l3_kstride,
             # ---- Phase B K-axis tiling ----
-            "dInner_2_tile": dInner_2_tile,
             "K_2_t": K_2_t,
-            "dInner_2_tail": K_2_tail * dInnerUnroll,
             "weight2_kmacro_bytes": weight2_kmacro_bytes,
             "had_reord_kmacro_bytes": had_reord_kmacro_bytes,
             "length_weight2_ktile": len_weight2_ktile,

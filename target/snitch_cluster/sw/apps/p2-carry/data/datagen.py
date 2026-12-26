@@ -97,7 +97,8 @@ class DataGenerator(_suc_carry_datagen.DataGenerator):
         # ---- out-proj isCore, K-tiled (out stays FULL & accumulates in place; y/weight are contiguous
         # K-tile slices since K is convFormat-outermost). Non-final K-tiles run NO_REQUANT. See isgemm-tiled. ----
         BF16 = 16
-        nb_op_k = self.kwargs.get("nb_op_k_tiles", 4)
+        # Phase A only (out_proj = 0): the K-tiling is unused, one tile keeps any dInner legal.
+        nb_op_k = self.kwargs.get("nb_op_k_tiles", 4) if self.kwargs.get("out_proj", 1) else 1
         assert dI % (self.dInnerUnroll * nb_op_k) == 0, "dInner must be a multiple of dInnerUnroll*nb_op_k_tiles"
         op_dInner_tile = dI // nb_op_k
         K_t = op_dInner_tile // self.dInnerUnroll

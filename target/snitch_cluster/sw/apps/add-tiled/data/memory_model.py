@@ -4,7 +4,7 @@
 # Not released under license. All rights reserved.
 #
 # Standalone L1 TCDM memory model for the `add-tiled` app.
-# Double-buffered tile pipeline: 2 a-slots (the sum is written in place) + 2 b-slots.
+# Double-buffered tile pipeline: 2 a-slots (the sum is written in place) + 2 slots per further operand.
 
 import os
 import sys
@@ -21,14 +21,11 @@ def build_report(params: dict) -> MemoryReport:
     nb_tiles = params["nb_tiles"]
     tile = N * FP8 // 8
 
-    report = MemoryReport("add-tiled", {"numElem": N, "nb_tiles": nb_tiles, "tile_bytes": tile})
+    nb_in = params.get("nb_in", 2)
+    report = MemoryReport("add-tiled", {"numElem": N, "nb_tiles": nb_tiles, "nb_in": nb_in, "tile_bytes": tile})
 
-    bufs = [
-        ("a_slot0", tile),
-        ("a_slot1", tile),
-        ("b_slot0 (+32 B bank offset)", tile + 32),
-        ("b_slot1", tile),
-    ]
+    bufs = [("a_slot0", tile), ("a_slot1", tile), ("operand slots (+32 B bank offset)", 32)]
+    bufs += [(f"operand{k}_slot{s}", tile) for k in range(nb_in - 1) for s in range(2)]
     report.add_section("Double-buffered tile pipeline", bufs)
     report.add_peak("Add tiled", sequential_bytes([s for _, s in bufs]))
     return report

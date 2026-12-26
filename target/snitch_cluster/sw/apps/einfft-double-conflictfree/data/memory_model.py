@@ -45,6 +45,7 @@ def build_report(params: dict) -> MemoryReport:
 
     len_x_branch = L * dPerB * FP8 // 8
     len_w_branch = dPerB * dPerB * FP8 // 8
+    w_skip = SKIP if (dPerB * Nu) % 128 == 0 else 2 * SKIP  # 64 B weight blocks on 256 B centres
     len_d = L * dPerB * FP8 // 8  # OS scratch (rr/ii) ConvFormat FP8
     len_cd = L * dPerB * BF16 // 8  # IS psum P (ri/ir) BF16
     len_bf16 = L * dPerB * BF16 // 8  # real SIMD staging
@@ -58,8 +59,8 @@ def build_report(params: dict) -> MemoryReport:
     os_half = [
         ("x_re (flatA, skip-128, x2)", 2 * SKIP * len_x_branch),
         ("x_im (flatA, skip-128, x2)", 2 * SKIP * len_x_branch),
-        ("W_re (OS, skip-128, x2)", 2 * SKIP * len_w_branch),
-        ("W_im (OS, skip-128, x2)", 2 * SKIP * len_w_branch),
+        ("W_re (OS, skip-128, x2)", 2 * w_skip * len_w_branch),
+        ("W_im (OS, skip-128, x2)", 2 * w_skip * len_w_branch),
         ("rr (OS scratch, skip-128)", SKIP * len_d),
         ("ii (OS scratch, skip-128)", SKIP * len_d),
     ]
@@ -69,8 +70,8 @@ def build_report(params: dict) -> MemoryReport:
     is_half = [
         ("x_re_conv (Conv, skip-128, x2)", 2 * SKIP * len_x_branch),
         ("x_im_conv (Conv, skip-128, x2)", 2 * SKIP * len_x_branch),
-        ("W_re_is (IS, skip-128, x2)", 2 * SKIP * len_w_branch),
-        ("W_im_is (IS, skip-128, x2)", 2 * SKIP * len_w_branch),
+        ("W_re_is (IS, skip-128, x2)", 2 * w_skip * len_w_branch),
+        ("W_im_is (IS, skip-128, x2)", 2 * w_skip * len_w_branch),
         ("P (IS psum, BF16, skip-128, x2)", 2 * SKIP * len_cd),
     ]
     report.add_section("IS half, banks 16-31 (skip-128)", is_half)
@@ -88,12 +89,12 @@ def build_report(params: dict) -> MemoryReport:
     # 2*max(OS, IS), not their sum. The SIMD region is contiguous and stacks on top.
     os_span = (
         align64(SKIP * len_x_branch) * 4  # x_re/x_im x2
-        + align64(SKIP * len_w_branch) * 4  # W_re/W_im x2
+        + align64(w_skip * len_w_branch) * 4  # W_re/W_im x2
         + align64(SKIP * len_d) * 2  # rr/ii (single)
     )
     is_span = (
         align64(SKIP * len_x_branch) * 4  # x_*_conv x2
-        + align64(SKIP * len_w_branch) * 4  # W_*_is x2
+        + align64(w_skip * len_w_branch) * 4  # W_*_is x2
         + align64(SKIP * len_cd) * 2  # P x2
     )
     simd_span = align64(len_bf16) + align64(len_bias_mini_branch) * 2 + align64(len_out_branch) * 2 * 2

@@ -76,24 +76,22 @@ class DataGenerator(DataGeneratorBase):
         self, bias_flat: list[int], nBranches: int, dPerB: int, seqLen: int, Mu: int, Nu: int, conv_unroll: int
     ) -> list[int]:
         """Semi-expand bias: repeat each conv_unroll-wide column group
-        (16/conv_unroll) times per BF16 cycle, and duplicate d2 groups L/Mu
-        times per d3 block so R13 walks flat (no negative stride).
-        Size: (dPerB/Nu)*(L/Mu)*(Nu/cu)*32 bytes/branch."""
+        (16/conv_unroll) times per BF16 cycle. One row of d2 groups per d3 block;
+        the program replicates it L/Mu times in TCDM so R13 walks flat.
+        Size: (dPerB/Nu)*(Nu/cu)*32 bytes/branch."""
         repeat = 16 // conv_unroll
         groups_per_d3 = Nu // conv_unroll
         n_d3 = dPerB // Nu
-        l2_count = seqLen // Mu
         assert len(bias_flat) == nBranches * dPerB
         out: list[int] = []
         for branch in range(nBranches):
             bb = bias_flat[branch * dPerB : (branch + 1) * dPerB]
             for d3 in range(n_d3):
-                for _ in range(l2_count):
-                    for d2 in range(groups_per_d3):
-                        g = d3 * groups_per_d3 + d2
-                        group = bb[g * conv_unroll : (g + 1) * conv_unroll]
-                        out.extend(group * repeat)
-        expected = nBranches * n_d3 * l2_count * groups_per_d3 * 16
+                for d2 in range(groups_per_d3):
+                    g = d3 * groups_per_d3 + d2
+                    group = bb[g * conv_unroll : (g + 1) * conv_unroll]
+                    out.extend(group * repeat)
+        expected = nBranches * n_d3 * groups_per_d3 * 16
         assert len(out) == expected, f"{len(out)} != {expected}"
         return out
 
@@ -206,11 +204,13 @@ class DataGenerator(DataGeneratorBase):
         len_bias_mini_branch = (dPerB // Nu) * l2_count * groups_per_d3 * 16 * BF16 // 8
         assert len_bias_mini_branch % nb_tiles == 0
         len_bias_mini_tile = len_bias_mini_branch // nb_tiles  # contiguous d3-major slice per tile
+        len_bias_row = groups_per_d3 * 16 * BF16 // 8  # one l2 row of a d3 block (L3 form)
+        len_bias_cmp_branch = (dPerB // Nu) * len_bias_row
 
         len_x = nBranches * len_x_branch
         len_w = nBranches * len_w_branch
         len_bias = nBranches * len_bias_branch
-        len_bias_mini = nBranches * len_bias_mini_branch
+        len_bias_mini = nBranches * len_bias_cmp_branch
         len_out = nBranches * len_out_branch
 
         # ---- TCDM footprint sanity check --------------------------------------
@@ -223,6 +223,7 @@ class DataGenerator(DataGeneratorBase):
         per_branch_resident = (
             _align64(len_x_branch) * 2  # x_re_b + x_im_b (FULL: reused by every N-tile)
             + _align64(len_bias_mini_branch) * 2 * 2  # b_re_pp[2] + b_im_pp[2] (FULL per branch)
+            + _align64(len_bias_cmp_branch) * 2  # L3-form bias rows (re, im)
             + _align64(len_d_tile) * 2 * 2  # out_re_pp[2] + out_im_pp[2] (TILE, ping-pong)
             + _align64(len_w_cat_tile) * 2  # W_pp[2]: combined [W_re|W_im] ping-pong
             + _align64(len_d_cat) * 2  # out_A=[rr|ri], out_B=[ir|ii]
@@ -282,6 +283,9 @@ class DataGenerator(DataGeneratorBase):
             "length_bf16": len_bf16,
             "length_bias_mini_branch": len_bias_mini_branch,
             "length_bias_mini_tile": len_bias_mini_tile,
+            "length_bias_row": len_bias_row,
+            "length_bias_cmp_branch": len_bias_cmp_branch,
+            "bias_rows_per_d3": l2_count,
             "SIMD_SUB_FP8_REQUANT": self.kwargs["M51_SIMD_SUB_FP8_REQUANT"],
             "SIMD_ADD_FP8_REQUANT": self.kwargs["M52_SIMD_ADD_FP8_REQUANT"],
             "SIMD_ADD_BF16_REQUANT": self.kwargs["M53_SIMD_ADD_BF16_REQUANT"],

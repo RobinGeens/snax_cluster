@@ -103,9 +103,9 @@ int main() {
     static uint8_t* ptr_out_l3 = NULL;
     if (snrt_global_core_idx() == 0) {
         (void)snrt_l3alloc(16 * 1024);
-        ptr_z_l3   = (uint8_t*)snrt_l3alloc(M2_length_z);
-        ptr_y_l3   = (uint8_t*)snrt_l3alloc(M2_length_y);
-        ptr_out_l3 = (uint8_t*)snrt_l3alloc(M2_length_iscore_out);
+        if (out_proj) ptr_z_l3 = (uint8_t*)snrt_l3alloc(M2_length_z);
+        ptr_y_l3 = (uint8_t*)snrt_l3alloc(M2_length_y);
+        if (out_proj) ptr_out_l3 = (uint8_t*)snrt_l3alloc(M2_length_iscore_out);
     }
     snrt_cluster_hw_barrier();
 
@@ -180,7 +180,7 @@ int main() {
                 gather_dt_bc(t, ptr_dt[t & 1u], ptr_BC[t & 1u]);
                 gather_conv_tile(t, ptr_x[t & 1u], M2_suc_x);
             }
-            if (i >= 2u && i <= M2_NB_L_TILES + 1u) spill_conv_tile(i - 2u, ptr_z[i & 1u], ptr_z_l3);
+            if (out_proj && i >= 2u && i <= M2_NB_L_TILES + 1u) spill_conv_tile(i - 2u, ptr_z[i & 1u], ptr_z_l3);
             if (i >= 3u) spill_conv_tile(i - 3u, ptr_y[(i - 3u) & 1u], ptr_y_l3);
         }
 
@@ -206,6 +206,19 @@ int main() {
 
         if (snrt_is_dm_core()) snrt_dma_wait_all();
         snrt_cluster_hw_barrier();
+    }
+    // out_proj = 0: Phase A only (y is the program output, z never leaves TCDM).
+    if (!out_proj) {
+        if (snrt_global_core_idx() == 0) {
+            uint32_t end_cycles = snrt_mcycle();
+            printf("[%d cc] Simbacore elapsed time: %u cycles\n", end_cycles, simbacore_cycles);
+            printf("[%d cc] Snitch elapsed time: %u cycles\n", end_cycles, end_cycles - start_cycles);
+            err += check_result_sample(ptr_y_l3, M2_suc_expected, M2_test_samples_y, nb_test_samples, "y (SUC)");
+            printf("Test p2-carry (Phase A only): %s: %u/%d errors (L=%d, dModel=%d)\n", err ? "FAIL" : "PASS", err,
+                   nb_test_samples, seqLen, dModel);
+        }
+        snrt_cluster_hw_barrier();
+        return err;
     }
     if (snrt_global_core_idx() == 0) printf("Phase A done (z/y spilled to L3), starting out-proj (K-tiled)\n");
 

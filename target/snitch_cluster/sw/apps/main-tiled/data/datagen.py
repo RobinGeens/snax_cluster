@@ -265,7 +265,7 @@ class DataGenerator(DataGeneratorBase):
 
         for sname, cfg in streamer_dict.items():
             bounds = list(cfg[0]) + [1] * (NUM_LOOPS - len(cfg[0]))
-            self.lines_params.append(f"int32_t M{mode_id}_{sname}_tb_{suffix}[] = {{{', '.join(map(str, bounds))}}};")
+            self.lines_params.append(f"static const int32_t M{mode_id}_{sname}_tb_{suffix}[] = {{{', '.join(map(str, bounds))}}};")
 
     def build_Phase1_data(self):
         mode_id = 1

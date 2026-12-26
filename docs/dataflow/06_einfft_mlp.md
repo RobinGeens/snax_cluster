@@ -255,6 +255,12 @@ resident footprint. Raising `nb_tiles` (subject to `N_t >= 2`) shrinks
 the per-tile buffers, so larger `(L, dModel)` fit; the floor is the
 FULL per-branch `x_re/x_im` (reused by every N-tile) plus mini-bias.
 
+The mini-bias repeats one row of column groups `L/Mu` times per d3 block.
+`einfft-tiled` keeps only that one row per d3 block in L3
+(`length_bias_cmp_branch` per branch and side) and replicates it into the
+mini-bias buffer with a TCDM-to-TCDM 2D DMA whose source stride is 0, so
+the bias costs `L/Mu` times fewer DRAM bytes and R13 still walks flat.
+
 Total live TCDM (un-tiled, `L=16, D=192`):
 ≈ 58 KiB (most of it the 16 FULL FP8 / BF16 broadcast buffers).
 
