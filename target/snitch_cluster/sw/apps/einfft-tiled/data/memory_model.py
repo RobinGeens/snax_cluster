@@ -53,6 +53,7 @@ def build_report(params: dict) -> MemoryReport:
     len_bf16 = L * dPerB_t * BF16 // 8
     # Mini-expanded bias (conv-walk order), FULL per branch, double-buffered.
     len_bias_mini_branch = (dPerB // Nu) * (L // Mu) * (Nu // cu) * 16 * BF16 // 8
+    len_bias_cmp_branch = (dPerB // Nu) * (Nu // cu) * 16 * BF16 // 8  # L3 form: one row per d3 block
 
     bufs = [
         # Inputs (FULL per branch: x is reused by every N-tile)
@@ -62,6 +63,8 @@ def build_report(params: dict) -> MemoryReport:
         ("bias_re_mini[1]", len_bias_mini_branch),
         ("bias_im_mini[0]", len_bias_mini_branch),
         ("bias_im_mini[1]", len_bias_mini_branch),
+        ("bias_re_rows", len_bias_cmp_branch),
+        ("bias_im_rows", len_bias_cmp_branch),
         # Outputs (TILE, ping-pong for DMA overlap)
         ("out_re_pp[0]",    len_d_tile),
         ("out_re_pp[1]",    len_d_tile),
@@ -94,6 +97,7 @@ def build_report(params: dict) -> MemoryReport:
     per_branch_resident = (
         align64(len_x_branch) * 2
         + align64(len_bias_mini_branch) * 2 * 2  # bias_re/im mini, double-buffered
+        + align64(len_bias_cmp_branch) * 2  # bias_re/im rows (L3 form)
         + align64(len_d_tile) * 2 * 2            # out_re_pp[2] + out_im_pp[2]
         + align64(len_w_branch_tile) * 2 * 2     # W_re_pp[2] + W_im_pp[2]
         + align64(len_d_tile) * 4                # rr, ii, ri, ir
@@ -105,7 +109,7 @@ def build_report(params: dict) -> MemoryReport:
     len_out = NB_BRANCHES * len_x_branch          # output is L*dPerB FP8 per branch, like x
     l3_bufs = [
         ("x_real/imag × 2 layers (L3)",         4 * len_x),
-        ("bias_mini × 4 (L3)",                  4 * NB_BRANCHES * len_bias_mini_branch),
+        ("bias_mini × 4 (L3)",                  4 * NB_BRANCHES * len_bias_cmp_branch),
         ("output_real/imag × 2 layers (L3)",     4 * len_out),
         ("weight_real/imag × 2 layers (L3)",     4 * NB_BRANCHES * len_w_branch),
     ]

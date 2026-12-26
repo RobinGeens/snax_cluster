@@ -75,6 +75,11 @@ int main(void) {
 
     uint8_t* p_after = _ALIGN64(ptr_out_im_pp[1] + M3_length_d_tile);
 
+    // L3-form bias (one row per d3 block), replicated into the mini bias in TCDM.
+    uint8_t* ptr_b_re_cmp = p_after;
+    uint8_t* ptr_b_im_cmp = _ALIGN64(ptr_b_re_cmp + M3_length_bias_cmp_branch);
+    p_after               = _ALIGN64(ptr_b_im_cmp + M3_length_bias_cmp_branch);
+
     // Combined weight ping-pong: each buffer holds [W_re_tile | W_im_tile] adjacently, so the
     // OSGEMM reads them as one N_cat = 2*N_t weight (flattenB is N-tile-major). The DMA fills
     // the W_re half at +0 and the W_im half at +M3_length_w_branch_tile.
@@ -136,10 +141,18 @@ int main(void) {
                     if (i == 0) {
                         snrt_dma_start_1d(ptr_x_re_b, layer_x_re_l3 + b * M3_length_x_branch, M3_length_x_branch);
                         snrt_dma_start_1d(ptr_x_im_b, layer_x_im_l3 + b * M3_length_x_branch, M3_length_x_branch);
-                        snrt_dma_start_1d((uint8_t*)ptr_b_re_pp[bbuf], layer_b_re_l3 + b * M3_length_bias_mini_branch,
-                                          M3_length_bias_mini_branch);
-                        snrt_dma_start_1d((uint8_t*)ptr_b_im_pp[bbuf], layer_b_im_l3 + b * M3_length_bias_mini_branch,
-                                          M3_length_bias_mini_branch);
+                        snrt_dma_start_1d(ptr_b_re_cmp, layer_b_re_l3 + b * M3_length_bias_cmp_branch,
+                                          M3_length_bias_cmp_branch);
+                        snrt_dma_start_1d(ptr_b_im_cmp, layer_b_im_l3 + b * M3_length_bias_cmp_branch,
+                                          M3_length_bias_cmp_branch);
+                        // Each d3 block's row repeated over the L/Mu windows (TCDM to TCDM, source held).
+                        for (uint32_t d3 = 0; d3 < M3_length_bias_cmp_branch / M3_length_bias_row; d3++) {
+                            uint32_t blk = d3 * M3_bias_rows_per_d3 * M3_length_bias_row;
+                            snrt_dma_start_2d((uint8_t*)ptr_b_re_pp[bbuf] + blk, ptr_b_re_cmp + d3 * M3_length_bias_row,
+                                              M3_length_bias_row, M3_length_bias_row, 0, M3_bias_rows_per_d3);
+                            snrt_dma_start_2d((uint8_t*)ptr_b_im_pp[bbuf] + blk, ptr_b_im_cmp + d3 * M3_length_bias_row,
+                                              M3_length_bias_row, M3_length_bias_row, 0, M3_bias_rows_per_d3);
+                        }
                     }
 
                     // Spill output tile (i-2), produced in the previous iter.
@@ -167,8 +180,8 @@ int main(void) {
                     set_simbacore_csr(M3_OSGEMM, seqLen, M3_dPerB, M3_dInner_cat, 1, 1);
 
                     // A: out_A = x_re @ [W_re|W_im] ; rebind for B: out_B = x_im @ [W_re|W_im]
-                    _set_streamer_start();
                     _set_simbacore_start();
+                    _set_streamer_start();
                     write_csr(STREAMER_START_CSR, 0);
                     write_csr(SIMBACORE_START, 0);
                     write_csr(BASE_PTR_READER_0_LOW, (uint32_t)ptr_x_im_b);
@@ -178,8 +191,8 @@ int main(void) {
                     simbacore_cycles += read_simbacore_perf_counter();
 
                     // B ; preload the full side-0 pass1' program (R7=rr, R13=ii, W3=bf16_a)
-                    _set_streamer_start();
                     _set_simbacore_start();
+                    _set_streamer_start();
                     write_csr(STREAMER_START_CSR, 0);
                     write_csr(SIMBACORE_START, 0);
                     set_simd_streamer_csr((uint32_t)ptr_outA, M3_R7_widen_ss, M3_R7_widen_tb, M3_R7_widen_ts,
@@ -218,8 +231,8 @@ int main(void) {
                                                   M3_W3_widen_ts);
                             write_csr(MODE, binop_fp8);
                         }
-                        _set_streamer_start();
                         _set_simbacore_start();
+                        _set_streamer_start();
                         write_csr(STREAMER_START_CSR, 0);
                         write_csr(SIMBACORE_START, 0);
                         while (read_csr(SIMBACORE_BUSY));
@@ -231,8 +244,8 @@ int main(void) {
                                               (uint32_t)bias_b, M3_R13_bias_ss, M3_R13_bias_tb, M3_R13_bias_ts,
                                               (uint32_t)out_t, M3_W3_fp8_ss, M3_W3_fp8_tb, M3_W3_fp8_ts);
                         write_csr(MODE, add_bias_mode);
-                        _set_streamer_start();
                         _set_simbacore_start();
+                        _set_streamer_start();
                         write_csr(STREAMER_START_CSR, 0);
                         write_csr(SIMBACORE_START, 0);
                         while (read_csr(SIMBACORE_BUSY));

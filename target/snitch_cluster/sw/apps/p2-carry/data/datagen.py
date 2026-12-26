@@ -8,7 +8,6 @@
 
 import os
 import sys
-import math
 import importlib.util
 
 import hjson
@@ -98,7 +97,8 @@ class DataGenerator(_suc_carry_datagen.DataGenerator):
         # ---- out-proj isCore, K-tiled (out stays FULL & accumulates in place; y/weight are contiguous
         # K-tile slices since K is convFormat-outermost). Non-final K-tiles run NO_REQUANT. See isgemm-tiled. ----
         BF16 = 16
-        nb_op_k = self.kwargs.get("nb_op_k_tiles", 4)
+        # Phase A only (out_proj = 0): the K-tiling is unused, one tile keeps any dInner legal.
+        nb_op_k = self.kwargs.get("nb_op_k_tiles", 4) if self.kwargs.get("out_proj", 1) else 1
         assert dI % (self.dInnerUnroll * nb_op_k) == 0, "dInner must be a multiple of dInnerUnroll*nb_op_k_tiles"
         op_dInner_tile = dI // nb_op_k
         K_t = op_dInner_tile // self.dInnerUnroll
@@ -135,16 +135,6 @@ class DataGenerator(_suc_carry_datagen.DataGenerator):
         ]:
             emit(f"uint32_t M2_{name} = {val};")
 
-        # osCore->SUC z safe-to-start (R10), scaled to one L-tile launch (main-tiled's formula on L_tile).
-        # The swizzled BC read removes the SUC front-end bottleneck, so its z consumption
-        # catches the osCore sooner: widen the release margin accordingly.
-        gemm_window_cnt = L_tile // su
-        gemm_total_tiles = (L_tile // su) * N_kern
-        gemm_cycles = gemm_total_tiles * self.dModel
-        suc_delta = (gemm_cycles - L_tile * dI) / self.dModel
-        margin = 2.0 if self.bc_swizzle else 1.2
-        r10_start = min(math.ceil(max(gemm_window_cnt, suc_delta) * margin), gemm_total_tiles)
-        emit(f"uint32_t M2_R10_start_cnt_lt = {int(r10_start)};")
         # NB_L_TILES and L_tile are already emitted by suc-carry's _emit_suc_carry (via super().run()).
 
 

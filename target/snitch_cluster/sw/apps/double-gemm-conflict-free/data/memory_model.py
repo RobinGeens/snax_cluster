@@ -30,6 +30,7 @@ def build_report(params: dict) -> MemoryReport:
     dModel = params["dModel"]
     dInner = params["dInner"]
     nb = params["nb_tiles"]
+    ac = 2 if params.get("nb_chunks", 1) > 1 else 1  # A_os and CD_is ping-pong across chunks
 
     report = MemoryReport(
         "double-gemm-conflict-free",
@@ -46,7 +47,7 @@ def build_report(params: dict) -> MemoryReport:
     len_b_os_tile = SKIP * ((dModel * dInner * FP8 // 8) // nb)
     len_d_os_tile = SKIP * ((L * dInner * FP8 // 8) // nb)  # spilled to L3, ping-pong resident
     os_bufs = [
-        ("A_os (osgemm A, full)", len_a_os),
+        ("A_os (osgemm A, full)", ac * len_a_os),
         ("B_os tile (x2)", 2 * len_b_os_tile),
         ("D_os tile (x2)", 2 * len_d_os_tile),
     ]
@@ -58,7 +59,7 @@ def build_report(params: dict) -> MemoryReport:
     len_a_is_tile = SKIP * ((L * dInner * FP8 // 8) // nb)
     len_b_is_tile = SKIP * ((dInner * dModel * FP8 // 8) // nb)
     is_bufs = [
-        ("CD_is (isgemm accum, full)", len_cd_is),
+        ("CD_is (isgemm accum, full)", ac * len_cd_is),
         ("A_is tile (x2)", 2 * len_a_is_tile),
         ("B_is tile (x2)", 2 * len_b_is_tile),
     ]

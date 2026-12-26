@@ -1,4 +1,4 @@
-# 5. FFT family: `fft`, `fft-tiled`, `fft-3way`, `fft-3way-tiled(-async)`, `fft-4way(-tiled-async)`
+# 5. FFT family: `fft`, `fft-tiled`, `fft-3way`, `fft-3way-tiled`, `fft-4way`
 
 > **All pages:**
 > [README](README.md) ·
@@ -25,8 +25,8 @@ SIMD Hadamards (CMul) and re/im deinterleaves. The
 streamer chain is fully on-chip — there are no software byte reorders
 between stages (the one exception is `fft-4way`'s reorder2 `m3↔m4`
 transpose, a scalar C loop in the un-tiled validation harness — see that
-section). In `fft-tiled` and `fft-3way-tiled` the deinterleave is fused into
-the CMul itself: the W3 writer's `[2, 2]` spatial loop (`ss = [8, re_region_size]`, 
+section). In `fft-tiled` and `fft-3way-tiled` the
+deinterleave is fused into the CMul itself: the W3 writer's `[2, 2]` spatial loop (`ss = [8, re_region_size]`, 
 temporal stride 16 B) scatters each 32 B CMul output beat's re half into the first output region and its im half into the second, 
 so no separate SIMD-Noop pass exists there. The un-tiled apps (`fft`, `fft-3way`, `fft-4way`) still run
 the deinterleave as a dedicated SIMD Noop pass.
@@ -71,42 +71,82 @@ Tiles use different axes per phase, because the two phases have different
 constraints:
 
 - **Phase A** (partition 1 + hadamard with fused re/im deinterleave) is
-  dModel-tiled. Each tile DMAs a `dModel`-slice of the input in, runs the two
-  accelerator stages on per-tile TCDM slots, and spills the per-tile deinterleaved
-  CMul output up to an L3 spill buffer. The fused CMul write emits col-major per
-  d-tile; the spill writes it into the L3 buffer in `flattenB` (K-tile-major)
-  order — the layout the Phase B IS-core reads (see below).
-- **Phase B** (partition 2) is **K-tiled**, mirroring `isgemm-tiled`. The
-  `partition2_out` psum stays FULL in TCDM and accumulates across tiles;
-  non-final tiles run in no-requant mode, final tile applies the requant.
+  dModel-tiled. Each tile DMAs a `dModel`-slice of the input in and runs the two
+  accelerator stages. The fused CMul write emits the tile in `flattenB`
+  (K-tile-major) order — the layout the Phase B IS-core reads (see below).
+- **Phase B** (partition 2) accumulates the FULL `partition2_out` psum in TCDM,
+  one K-step per launch (`NO_REQUANT`, requant on the last), reading its K-steps
+  from a K-tile slot of `K_2_t = K_2/nb_tiles_B` K-steps.
 
-The L3 spill is needed because the reorder output of all of Phase A would
-not fit in TCDM at once.
+**Where `hadamard_reordered` lives** (chosen by `memory_model.py` `plan()`):
+
+- **direct** (`nb_tiles_B == 2`, so K-tile 0 is exactly the re half): the CMul
+  writes each tile's re half **in place** into the K-tile slot (W3 k2-group stride
+  = one full K-step, base = the tile's `d0` offset) and its im half into a separate
+  im region (W3 re/im split stride = `im − slot`). The re half never leaves TCDM.
+  - **resident** (both halves and the psum fit): the im region sits clear of the
+    psum, Phase B reads it in place and nothing goes through L3.
+  - otherwise the im region lies under the future psum: each tile's im half is
+    spilled to L3 behind the next tile's compute and reloaded into the K-tile slot
+    for Phase B.
+- **fallback** (any other `nb_tiles_B`, direct does not fit, or `direct: 0` in the
+  params): the CMul writes
+  per-tile ping-pong slots that are spilled to L3 (one DMA per k2-group and re/im
+  half); K-tile 0 loads behind the last spill when its slot stays below them.
+
+In the non-resident modes the K-tile slot is a ring: K-step `k` sits in cell
+`k % K_2_t` and is loaded from L3 as soon as launch `k − K_2_t` has consumed the
+cell, so with `K_2_t > 1` the reloads hide behind the running launches.
+
+**Launches.** Every IS-core launch runs a single K-step:
+
+- The launch that opens an accumulation reads its psum from a 64 B zero block
+  (R13 base = the block, temporal stride 0), so no psum is ever zero-filled.
+- The requantising launch stops W3 after its last real beat. The core pads an FP8
+  result with as many zero beats as real ones (BF16 footprint); bounding W3 to the
+  real beats skips that half. The padder then holds 5 zero beats in the W3 path
+  (writer FIFO 4 + output register 1). A following SIMD start with zeroed shape
+  CSRs, **core before streamer**, resets the padder and a W3-only program (R7/R13
+  bounds 0, W3 bound 5) drains them into cells that are overwritten next (the CMul
+  target in Phase A, the dead K-tile slot after Phase B). The count is a property
+  of the RTL: the app hangs if it is too high and fails its check if too low.
+- Partition 1's FP8 output is written as a re and an im quarter `L·dModel_tile + 32`
+  bytes apart (W3 `[q, 2]`), which puts the four words of a CMul input beat (R7
+  spatial `[64, quarter]`) in four different banks. With `K_1 > 1` the psum sits in
+  front of the quarters.
+- A start CSR fires on the write and the write blocks until the unit is idle, so a
+  GEMM launch is `streamer start, core start, delayed-R11 start` with only a
+  core-busy poll before the next one. Each launch's streamer program is written
+  during the previous launch.
 
 **`hadamard_reordered` L3 layout (`flattenB`).** The partition-2 IS-core reads
 its `B` input (the `2·L2 × L1·dModel` stacked re/im matrix) in `flattenB`
 (`K_M_N`) order: the `2·L2` contraction rows are split into `2·L2/seqLenUnroll`
 K-tiles laid out **outermost**, each followed by its full `L1·dModel` N-sweep.
-When `L2 == seqLenUnroll` each re/im half is exactly one K-tile and `flattenB`
-collapses to plain col-major reals-then-imags, so the Phase A spill is a single
-contiguous 1D DMA. When `L2 > seqLenUnroll` the col-major tile output no
-longer matches `flattenB`, so the Phase A spill **scatters** each
-`seqLenUnroll`-element block `reals[m·L2 + k2·seqLenUnroll … ][d]` into its
-`flattenB` block `(k2, d, m)` (a `k2 × dModel_tile` loop of block-granular 2D
-DMAs). Phase B then reads each K-slice as a contiguous L3 chunk. This keeps the
-fused CMul writer L2-agnostic and folds the K-tile reorder into the
-already-present spill DMA.
+The CMul emits one `seqLenUnroll`-element block per beat (one k2-group of a fixed
+`(l1, d)`), so the fused W3 write's four temporal levels `[k2-group, l1, M-tile, d]`
+place each block at its tile-local `flattenB` position `((k2g·dModel_tile + d)·L1 + m)`.
+A tile's k2-group is then one contiguous run of `dModel_tile·L1` blocks that lands in
+L3 at `(k2g·dModel + d0)·L1` — one 1D DMA per k2-group and re/im half, for any `L2`
+(for `L2 == seqLenUnroll` there is a single k2-group and the layout is plain col-major).
+Phase B then reads each K-slice as a contiguous L3 chunk.
 
 | Tensor                            | Phase | Lifecycle                                                          |
 | --------------------------------- | ----- | ------------------------------------------------------------------ |
 | `weight1`, `weight2`              | A / B | **shared** — preloaded once, sliced per tile via base-pointer move |
 | `twiddles`                        | A     | **shared** — depends only on `(l1, l2)`, not `d`                   |
-| `in_tile`                         | A     | **tiled** — per-tile dModel-slice (single-buffered)                |
-| `partition1_out_tile`             | A     | **tiled** — per-tile psum slot                                     |
-| `had_reord_a_tile`                | A     | **tiled** — per-tile deinterleaved CMul output                     |
-| `hadamard_reordered_l3`           | A→B   | **L3 spill** — assembled across Phase A tiles, consumed in Phase B |
-| `had_reord_b_ktile`               | B     | **tiled** — per-K-tile B slot                                      |
-| `partition2_out`                  | B     | **FULL accumulator** — psum across K-tiles, final FFT output       |
+| `in_tile`                         | A     | **tiled** — per-tile dModel-slice, ping-pong against the DMA       |
+| `partition1 slot`                 | A     | **tiled** — `[psum (K_1 > 1) | re quarter | im quarter]`, single   |
+| `had_reord_a_tile`                | A     | **fallback only** — per-tile CMul output, ping-pong                |
+| `zero`                            | A / B | **shared** — 64 B block, K-step-0 psum source of every accumulation |
+| `hadamard_reordered_l3`           | A→B   | **L3 spill** — im half (direct) or all of it (fallback); unused when resident |
+| `had_reord_b_ktile`               | A / B | K-tile slot; direct: the re half, written by the CMul              |
+| `im region`                       | A / B | direct: im half; under the psum unless resident                    |
+| `partition2_out`                  | B     | **FULL accumulator** — psum across K-steps, final FFT output       |
+
+**Verification.** `partition2_out` is sample-checked in TCDM; the L3 copy of
+`hadamard_reordered` is checked only in the fallback mode (in direct mode its re
+half never reaches L3).
 
 ## `fft-3way` (3-way, `L = L1 · L2 · L3`)
 
@@ -145,14 +185,14 @@ activations = `~32 KiB · dModel`) that blow past the 512 KiB TCDM for any reali
 
 Per outer slice (`nb_tiles_A` = number of slices, must divide `dModel`):
 
-1. For each l3-tile, DMA-gather the tile's input + twiddles into contiguous
-   tile-local buffers (for `nb_l3 = 1` this is the whole `dM`-channel slice).
+1. For each l3-tile (processed in **descending** order), DMA-gather the tile's input
+   + twiddles into contiguous tile-local buffers (for `nb_l3 = 1` this is the whole
+   `dM`-channel slice).
 2. Run the 4-step kernel (partition1 → hadamard1 → partition2 → hadamard2, each
-   hadamard with the fused re/im deinterleave write) per l3-tile, assembling the
-   full `[re|im]` H2; then run
+   hadamard with the fused re/im deinterleave write) per l3-tile; hadamard2 writes
+   the tile's `[re|im]` K-blocks straight into the full H2 (its W3 split stride is the
+   im-region offset, its base the tile's K-block). Then run
    **partition3** as a K-tiled (over `nb_l3`) accumulation reading that H2.
-   Descriptors are the un-tiled `fft-3way` descriptors with `dModel → dM`,
-   `L3 → l3_tile` and the fused W3 split write on the hadamards.
 3. **Scatter** `partition3_out` into its d-slice of the full L3 output. The output
    is flattened `K_M_N` (`d` outer in the column axis, `Mu = seqLenUnroll`), so a
    d-slice is `M_3 = 2·L3/seqLenUnroll` strided row-blocks, **not** one contiguous
@@ -167,57 +207,84 @@ Per outer slice (`nb_tiles_A` = number of slices, must divide `dModel`):
 
 The full output is assembled in L3 and verified there (scalar reads).
 
-**TCDM footprint.** Stages 1-4 use **tile-local** buffers (one l3-tile at a time):
-gathered `in_tile`/`tw1_tile`/`tw2_tile`, a BF16 per-tile psum `P_tile`
-(`slot_size_tile = 2·Lt·dM·2`, reused by gemm1/2), and one FP8 hadamard scratch
-buffer `H2` (`slot_size_tile/2`, cmul1's deinterleaved output = gemm2's input;
-cmul2 writes `H2_full` directly for `nb_l3 = 1`). The assembled full **H2**
-(`2·L·dM` FP8) is resident from stages 1-4 into partition3, and sits **below** the
-stages-1-4 scratch. Partition3's psum **P3** (full BF16, `2·L·dM·2`) overlays the
-now-dead scratch and may spill upward into free TCDM without touching `H2_full`, so
-`peak = weights + full_H2 + max(stages-1-4 scratch, P3)`. The footprint shrinks with
-`nb_tiles_A` (smaller `dM`) and with `nb_l3` (smaller per-tile scratch); P3 is bounded
-by the TCDM budget, not by the scratch size.
+**No psum zero-fills.** Every IS-GEMM read-accumulates its psum through R13/W3, so
+each accumulation needs a zero start. Instead of DMA zero-fills, every launch covers
+at most 2 K-steps and the launch that *opens* an accumulation reads its K-step-0
+psum from a resident **zero buffer**: R13's base is the zero buffer and its K-stride
+is `psum − zero`, so K-step 1 (and every later launch of the same accumulation, with
+K-stride 0) reads the psum itself. gemm2 and the partition-3 chunks have 2 K-steps
+by construction; gemm1 (`K_1 = L1/16`) is K-chunked into `nb_k1 = ⌈K_1/2⌉` launches
+like partition 3 (`NO_REQUANT` chunks, requant + transpose on the last).
+
+**No output zero pad.** The core pads a requantised FP8 result with as many zero
+beats as real ones (the BF16 psum footprint). Every requantising launch bounds W3 to
+the psum K-steps plus the **real** output beats, which skips that half of the write
+phase. W3 writes the output **behind** the psum (R13 keeps its own bounds), so a
+buffer is `[psum K-step 0 (2-K-step launches only) | FP8 output]`. The padder is
+left holding `stale_beats = 5` zero beats in the W3 path (writer FIFO 4 + output
+register 1; a property of the RTL — too high a count hangs, too low fails the
+check). The next launch is always SIMD, started **core before streamer** with zeroed
+shape CSRs, which resets the padder and routes the stale beats through the SIMD
+output path:
+
+- cmul1 / cmul2 take them as a 5-beat prefix of their W3 program (base −5 beats,
+  bound +5). The re prefix lands below the target (pad bytes, or the next-lower
+  l3-tile's block, written later because tiles run in descending order); the im
+  prefix lands in the re half's tail before that is written (cmul1) or in the
+  `h_gap` between H2's re and im regions (cmul2). Partition 3 skips the gap through
+  its R12 K-stride (`nb_l3 = 1`) or its im-chunk base.
+- after partition 3 a W3-only SIMD launch (R7/R13 bounds 0) drains them into pad
+  bytes, so the next GEMM (or the next program) starts clean.
+
+**De-aliased CMul inputs.** gemm1/gemm2 lay their psum and FP8 output out in
+**quarters** of `q_stride = Lt·dM + 32` bytes (BF16 K-step = 4 quarters, FP8 output
+= re + im quarter; R13/W3 `[q, 4·K]`). The CMul's R7 reads re and im `q_stride`
+apart, so the four words of a beat sit in four different banks; with the plain
+`Lt·dM` split (a multiple of 256 B) re and im hit the same bank every beat and
+cmul1 ran at half rate.
+
+**TCDM layout** (`memory_model.py` `plan()`, offsets exported to `data.h`):
+`[weights | pad | H2_full (re, gap, im) | zero | pad | in | tw1 | tw2 | P+F | pad | H2c]`.
+`P+F` is the gemm1/gemm2 psum + output (6 quarters). With `nb_l3 = 1` nothing is
+prefetched into `in` before gemm2 ends, so `H2c` overlays it. Partition 3's psum
+**P3** (full BF16, `2·L·dM·2`) overlays the dead `P+F`/`H2c` scratch but stays above
+`in`/`tw1`/`tw2`, and its FP8 output sits behind it, clear of everything the next
+slice's gemm1 + cmul1 write (**hidden** layout). The zero buffer is P3-sized when
+that fits, so partition 3's first read comes from it too; otherwise it is `P`-sized
+and P3 is zero-filled by DMA once per slice. When the hidden layout does not fit,
+`plan()` falls back to the **compact** one: P3 overlays all the scratch from `in` on,
+its last launch keeps the zero pad and writes the output in place (no stale beats),
+and the scatter and the next slice's gathers run serially after it.
 
 | Tensor | Lifetime | Notes |
 | --- | --- | --- |
 | `weight1/2/3` | all slices | **shared** — preloaded once, broadcast over `d` |
+| `zero` | all slices | K-step-0 psum source of every accumulation |
 | `in_tile`, `tw1_tile`, `tw2_tile` | per l3-tile | gathered from `dft_in`/`twiddles` |
-| `P_tile` (partition psum) | per l3-tile | BF16 `slot_size_tile`; gemm1→cmul1, gemm2→cmul2 |
-| `H2` (cmul1 out, deinterleaved) | per l3-tile | FP8 `slot_size_tile/2` |
-| `H2_full` (`[re|im]` partition-3 input) | stages 1-4 → partition3 | FP8 `2·L·dM`, assembled on-chip |
-| `P3` (partition-3 psum) | partition3 | BF16 `2·L·dM·2`, overlays dead stage scratch |
+| `P+F` (partition psum + output) | per l3-tile | 6 quarters; gemm1→cmul1, gemm2→cmul2 |
+| `H2c` (cmul1 out, deinterleaved) | per l3-tile | FP8 `2·Lt·dM` |
+| `H2_full` (`[re|gap|im]` partition-3 input) | stages 1-4 → partition3 | FP8 `2·L·dM`, written by cmul2 |
+| `P3` (partition-3 psum + output) | partition3 → scatter | BF16 `2·L·dM·2` + FP8 half behind it |
 | `output` (full `partition3_out`) | L3 | assembled by the per-slice 2-D scatter |
 
 **Latency hiding (DMA + CSR).**
 
-- **Psum zero-fills behind compute.** Each gemm read-accumulates its psum via R13/W3,
-  so each needs a zeroed target (`K_1=1` but `K_2=K_3=2` — the zero is not removable,
-  only hideable). For `nb_l3 = 1` the two slot-sized psum buffers alternate roles each
-  slice (gemm1 + partition3 share one, gemm2 the other), so every zero-fill and the
-  next slice's input gather hide behind a compute window; only the per-slice output
-  scatter stays on the critical path. For `nb_l3 > 1` a single tile psum is shared, so
-  its two zeros run in short dedicated DMA windows after each cmul; everything else
-  hides behind compute.
-- **H2 ping-pong (`nb_l3 > 1`).** The cmuls write one H2 slot per tile (alternating)
-  while the previous tile's H2-assembly DMA drains the other behind the next
-  gemm1+cmul1; the last tile's assembly folds into the pre-partition3 window. The
-  next tile's in/tw1 gathers ride behind gemm2+cmul2 and its tw2 gather behind the
-  next gemm1+cmul1, so no gather is ever exposed. (`fft-3way-tiled-async` does the
-  same with its per-tile H2 stage-out to L3, folding the last stage-out ahead of the
-  first N-tile gather — the DMA engine runs transfers in issue order.)
-- **CSR setup behind the accelerator.** The streamer latches its config at `start`
-  (verified: programming a step's CSRs — including disabling the *running* gemm's
-  R11/R12 ports — mid-run does not disturb it), so each step's ~50 streamer-CSR writes
-  are issued while the previous step still runs. The 6-write simbacore MODE CSR stays
-  serial (issued right before each `start`).
+- **Streamer programs behind the accelerator.** The streamer latches its config at
+  `start`, so every launch's streamer-CSR writes are issued while the previous
+  launch runs.
+- **Blocking starts.** A start CSR fires on the write and the write blocks until the
+  unit is idle, so a GEMM launch is `streamer start, core start, delayed-R11 start`
+  behind a core-busy poll; only the SIMD launches (core first) poll the streamer.
+- **DMA behind compute.** The tile's `tw2` gather rides behind gemm1+cmul1, the next
+  tile's `in`/`tw1` gathers behind gemm2+cmul2, the next slice's first gathers behind
+  partition 3, and a slice's output scatter behind the next slice's first
+  gemm1+cmul1. Only the first gathers and the last scatter are serial (hidden
+  layout).
 
-The residual Snitch overhead is the per-invocation **streamer fill/drain**
-(W3 writer + bank-transposer) across the small accelerator invocations
-(5 per slice): that drain does **not** overlap — consecutive steps have true data deps
-*and* share the R13/W3 ports, so no streaming-chain is possible — and shrinks only with
-fewer invocations (capped by the 512 KiB TCDM at `dM=12`). Reducing it further is an
-RTL-level concern (faster transposer/W3), not a SW one.
+The residual Snitch overhead is the per-invocation pipeline fill/drain of the small
+accelerator invocations: consecutive steps have true data deps *and* share the
+R13/W3 ports, so no streaming-chain is possible, and it shrinks only with fewer
+invocations, i.e. the largest `dM` that fits the TCDM.
 
 **Verification.** Only the final `partition3_out` is byte-checked (±1-LSB). Slicing
 is **exact**: the per-slice kernel is the un-tiled `fft-3way` kernel run on `dM`
@@ -230,38 +297,6 @@ HW-vs-Scala-model FP8 rounding floor: many FFT outputs are near-zero and land on
 FP8 rounding boundaries, so a few round-to-zero or flip ±1 LSB. The 2-way
 `fft-tiled` shows the same floor (~1/50); `einfft` (no DFT-matmul rounding) hits
 0/100. It is independent of `nb_tiles_A`, so prefer the largest `dM` that fits.
-
-## `fft-3way-tiled-async` (l3-streamed, for long sequences)
-
-`fft-3way-tiled` keeps every partition tile (so `LxD_tile`) resident, for a total of  `~9·L·D_tile` + `twiddles1 (2·L)`
-This app streams the `L3` axis to fit much longer sequences
-
-The key structural fact: `m3` (the `L3` axis) is a batch factor for partitions 1&2
-(they run independently per `m3`) but the contraction axis of partition 3. So:
-
-1. Stages 1–4 run per `l3`-tile (`l3_tile` channels of `m3`, must be a multiple of
-   `seqLenUnroll`). Their input + twiddles are DMA-gathered from DRAM into contiguous
-   tile-local buffers, on which the unchanged `L3=l3_tile` descriptors are correct.
-2. Each tile's reordered output is staged to L3 with its re/im halves split into the
-   full-K order. Partition 3 contracts the complex `m3` axis, whose K dimension is
-   stacked `[re(all m3) | im(all m3)]`. A tile produces `[re(tile m3) | im(tile m3)]`
-   (cmul2's fused split write), so concatenating tiles would scramble K
-   (`[re t0|im t0|re t1|im t1]`). Instead the stage-out sends the tile's re half to the
-   L3 re region (`+ lt·h2_half`) and its im half to the im region
-   (`+ h2_im_region + lt·h2_half`), so L3 ends up as the correct
-   `[re t0|re t1|…|im t0|im t1|…]`.
-3. Partition 3 N-tiles its output batch (`N_3 = dM·L1·L2`) into `nb_ntile` chunks. Each
-   chunk gathers its full-K `H2` `N`-run back from L3 into a small TCDM buffer, then
-   K-tiles the contraction into `nb_l3` chunks of `K=2·L3_padded/nb_l3` and accumulates. The K-tiling is required because the
-   IS-core hangs if a single `ISGEMM_SQ` is given the full `K=2·L3_padded` once `2·L3 > ~32`
-   (e.g. `K=96` at `L3=32`). Because both `weight3` and the gathered `H2` are now in `[re|im]`
-   order, contiguous K-chunks pair correctly. Then scatter the chunk to the L3 output.
-
-So only one `l3`-tile of stages-1–4 scratch, one gathered `N`-tile of `H2`, and one `N`-tile
-of the partition-3 psum are ever resident. Partition 3 runs only after stages 1–4 finish for a
-slice, so its buffers (`h2_ntile`, `P3`) overlay the by-then-dead stages-1–4 scratch (in
-`src/fft.c`, `ptr_h2ntile = ptr_in`). Peak ≈ `weights + max(in_tile + tw1_tile + tw2_tile +
-P_tile + 2·H_tile, h2_ntile + P3_ntile)` (all in `memory_model.py`).
 
 ## `fft-3way-L8` (3-way with a factor-8 axis, `L3 < seqLenUnroll`)
 
@@ -311,51 +346,10 @@ exception: partition3 contracts `m3`, but after partition2/cmul2 the data has `m
 `m3` must be gathered to the K-axis — an `m3↔m4` transpose. The bank-based streamers cannot do
 this (a bank is a fixed run of contiguous bytes; a transpose needs a strided scatter). The
 un-tiled `fft-4way` does it as a scalar C loop (it is a kernel-validation harness, not a
-performance target); the async variant folds it into the L3-staging DMA (which *can* scatter),
-exactly as the 3-way async stages H2 with its re/im split.
+performance target).
 
 `fft-4way` keeps every buffer resident, so it only fits small `dModel` at the minimum valid
 `L = 8192` (`L1=16, L2=L3=L4=8`); use it to validate the kernel. Residual sim errors are the
 FFT FP8 rounding floor (near-zero outputs landing on FP8 boundaries), cascaded across four
 partitions — same nature as the 3-way's `~2/25` floor.
-
-## `fft-4way-tiled-async` (l3-streamed, for `L = 16⁴` and beyond)
-
-The dModel-tile alone cannot fit `L = 65536`: it only slices `dM` and leaves the L-proportional
-buffers (`twiddles1 ≈ 2·L`, the BF16 partition psum `≈ 4·L·dM`, two FP8 hadamards `≈ 2·L·dM`)
-intact — peak `≈ 717 KiB > 512 KiB` even at `dM=1`. Two tilings cut the peak; the whole
-partition-3 input (`packed3 = 2·L·dM` FP8) always stays TCDM-resident — no L3 spill.
-
-**Stages 1–2 tiling** (pick one axis; each tile runs p1 → cmul1 → reorder1 → p2 → cmul2 →
-reorder2 into `packed3`):
-- `l3_tile < L3`: stream `m3` (the partition-3 contraction) per `l3`-tile; the tile's input and
-  twiddles are DMA-gathered from DRAM so the `m3`-block lands in K-position for partition 3.
-- `nb_m4 > 1` (requires `L3 == 16`, `dM == 1`): stream `m4`-blocks instead. The tile's slices
-  are contiguous in the chip layouts (1-D input DMA, one chunk per `k1`/`k2` twiddle row), and
-  reorder2 scatters each `(k1,k2)`'s `L4t` m3-runs to their `m4` slots in `packed3`.
-
-**Stages 3–4 N-chunking** (`nb_ntile > 1`, requires `L4 == 16`, `nb_tiles_A == 1`): once
-`packed3` is assembled, `partition3 → cmul3 → reorder3 → partition4 → output scatter` run per
-`(k1,k2)` column chunk (`L1·L2/nb_ntile` a-values). The partition-3 B-walk reads the chunk's
-N-run inside each K-block of the resident `packed3` (the K stride stays the full-N block); the
-chunk buffers `P3/H3/packed4/P4` are private, and the scatter drains the chunk's slice of each
-`M_4` row-block (FP8 payload) to the L3 output. At `L = 65536 = 16⁴` with
-`nb_m4 = nb_ntile = 4` the peak is ≈ 325 KiB.
-
-**reorder1 / cmul2 regimes.** partition2's B needs its re/im K-tiles outermost. At `2·L2 ≤ 16`
-one block-swap SIMD NOOP emits the single mixed K-tile; at `L2 == 16` the halves are separate
-K-tiles, split by two 2-D DMAs (`seqLenUnroll`-byte chunks at `2·seqLenUnroll` source stride).
-cmul2's re/im spatial jump follows the same regime: `L2` rows within the block for `2·L2 ≤ 16`,
-the second row-block (half the FP8 payload) at `L2 == 16`.
-
-**reorder2 / reorder3 regimes.** Both deinterleave the cmul re/im into the next partition's
-K-blocks, in HW, picked by the contracted axis length:
-- axis `== 16` (`= seqLenUnroll`): re/im split into K-blocks via two DMA gathers (`Lx`-byte
-  chunks at `2·Lx` source stride); under `nb_m4` tiling per `(k1,k2)`, at the tile's `m4`
-  offset.
-- `2·axis ≤ 16` (`K = 1`): the split degenerates to the block-swap SIMD NOOP (reuses
-  reorder1's `R7_2B/W3_2B`), writing the N-major next-partition input directly.
-
-**Factorisation limits.** `L1 == 16`; `L2 ≤ 16`; `L3 ≤ 32` (`2·L3 ≤ 64`, one square tile);
-`nb_m4` requires `L3 == 16`, `dM == 1` and `nb_l3 == 1`; `nb_ntile` requires `L4 == 16`.
 

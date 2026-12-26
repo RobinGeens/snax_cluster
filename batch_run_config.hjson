@@ -32,8 +32,6 @@
                     nb_tiles: 16 // power of 2. 8 too small
                     bc_pad_banks: 0
                     bc_swizzle: 1
-                    safe_to_start_r10: 11
-                    safe_to_start_r11: 6000
                 }
                 // {
                 //     name: IN main C
@@ -56,8 +54,6 @@
                     nb_tiles: 11
                     bc_pad_banks: 0
                     bc_swizzle: 1
-                    safe_to_start_r10: 5
-                    safe_to_start_r11: 3000
                 }
             ]
         }
@@ -242,7 +238,7 @@
                     nb_tiles: 4 // 8 not possible
                 }
                 // P2 out proj B (Simba-L IN) removed: p2-carry now fuses this output projection into its
-                // Phase B (K-tiled), so the SUC/in proj B p2-carry entry above computes the full P2.
+                // Phase B (K-tiled), so the P2 B p2-carry entry below computes the full P2.
 
                 {  // FFT
                     name: fft D
@@ -256,13 +252,10 @@
             ]
         }
         {
-            // SUC P2 (osCore in-proj + SUC), all but out proj — now via p2-carry: on-chip SSM state carry
-            // replaces P2-async's BC/oscore_in async rings (~-44% on the P2 part). The output projection is
-            // still the separate GEMM below, since p2-carry's fused out-proj does not fit in TCDM here.
             app: p2-carry
             params: [
                 {
-                    name: SUC/in proj B
+                    name: P2 B
                     model: Simba-L IN
                     force: false
                     seqLen: 768
@@ -272,6 +265,7 @@
                     nb_l_tiles: 12 // L_tile=64
                     bc_pad_banks: 0
                     bc_swizzle: 1
+                    out_proj: 1
                 }
             ]
         }
@@ -383,6 +377,13 @@
             params: [
 
                 {
+                    name: einfft A
+                    model: Simba-L IN
+                    force: false
+                    seqLen: 784 // x4
+                    dModel: 96
+                }
+                {
                     name: einfft B
                     model: Simba-L IN
                     force: false
@@ -479,26 +480,6 @@
             ]
         }
         {
-            app: fft-4way-tiled-async
-            params: [
-                {
-                    name: fft A
-                    model: Simba-L CS
-                    force: false
-                    seqLen: 65536
-                    dModel: 1 // x 96
-                    L1: 16,
-                    L2: 16,
-                    L3: 16,
-                    L4: 16,
-                    nb_tiles_A: 1
-                    l3_tile: 16
-                    nb_m4: 4
-                    nb_ntile: 4
-                }
-            ]
-        }
-        {
             app: fft-3way-tiled
             params: [
                 {
@@ -547,24 +528,20 @@
                     L1: 32,
                     L2: 16,
                     L3: 32,
-                    nb_tiles_A: 8
+                    nb_tiles_A: 4
                     l3_tile: 16
                 }
-            ]
-        }
-        {
-            app: isgemm-tiled
-            params: [
-                // ImageNet
-                // Sizes D
                 {
-                    name: fft D
-                    model: Simba-L IN
+                    name: fft C
+                    model: Simba-L CS
                     force: false
-                    dim0: 48
-                    dim1: 528
-                    dim2: 528
-                    nb_tiles: 11
+                    seqLen: 16384, // 128x128 windows
+                    dModel: 16,
+                    L1: 32,
+                    L2: 16,
+                    L3: 32,
+                    nb_tiles_A: 8
+                    l3_tile: 16
                 }
             ]
         }
@@ -602,7 +579,7 @@
                     name: downsample C
                     model: Simba-L IN
                     force: false
-                    seqLen: 16 // 2x
+                    seqLen: 16 // x3 (one IS-core GEMM of 16 tokens per call)
                     dModel: 3456 // = 9 * 384
                     dInner: 528
                     nb_tiles: 18
@@ -723,11 +700,11 @@
                     name: segformer E
                     model: Simba-L CS
                     force: false
-                    seqLen: 32 // x1024 -> 32768
-                    dModel: 2048
+                    seqLen: 64 // x680 -> 43520: fuse split per stage (65536 + 16384 + 4096 + 1024 tokens, 512 -> 512), same shape as segformer D
+                    dModel: 512
                     dInner: 528
                     dtRank: 24
-                    nb_tiles: 22
+                    nb_tiles: 11
                 }
             ]
         }
@@ -818,28 +795,28 @@
         {
             app: isgemm-tiled
             params: [
-                {
+                {  // stage-D DFT / IDFT as one GEMM: the DFT matrix times the tokens x channels data, unpadded (the stage's 49 tokens as 48, as rms D and einfft D)
                     name: fft D
                     model: Simba-S IN
                     force: false
-                    dim0: 48
-                    dim1: 480 // 448 (K) -> mult of 24
-                    dim2: 896
-                    nb_tiles: 10
+                    dim0: 96 // 48 frequencies x (re, im)
+                    dim1: 48 // tokens (reduction)
+                    dim2: 448 // channels
+                    nb_tiles: 1
                 }
             ]
         }
         {
-            app: conv-downsample
+            app: double-gemm-conflict-free
             params: [
-                { // 320 -> 448 downsample
+                { // 320 -> 448 downsample, was conv-downsample (1.7x slower per token, snax vsim 11-25)
                     name: downsample C
                     model: Simba-S IN
                     force: false
                     seqLen: 16 // x1.53125
                     dModel: 2880 // = 9 * 320
-                    dInner: 448
-                    nb_tiles: 15
+                    dInner: 456 // 448 -> mult of 24; 24-column tiles, the only width that fits (451.5 KiB)
+                    nb_tiles: 19
                 }
             ]
         }
@@ -942,7 +919,7 @@
             app: p2-carry
             params: [
                 {
-                    name: SUC/in proj B
+                    name: P2 B
                     model: Simba-S IN
                     force: false
                     seqLen: 784 // x1
@@ -952,6 +929,7 @@
                     nb_l_tiles: 7 // L_tile=112 (784=112*7)
                     bc_pad_banks: 0
                     bc_swizzle: 1
+                    out_proj: 1
                 }
             ]
         }
@@ -969,8 +947,6 @@
                     nb_tiles: 14
                     bc_pad_banks: 0
                     bc_swizzle: 1
-                    safe_to_start_r10: 11
-                    safe_to_start_r11: 6000
                 }
                 {
                     name: main D
@@ -982,8 +958,1212 @@
                     nb_tiles: 19
                     bc_pad_banks: 0
                     bc_swizzle: 1
-                    safe_to_start_r10: 5
-                    safe_to_start_r11: 3000
+                }
+            ]
+        }
+        {
+            app: isgemm-tiled
+            params: [
+                {  // stage-D DFT / IDFT as one GEMM: the DFT matrix times the tokens x channels data, unpadded (the stage's 49 tokens as 48, as main D, rms D and einfft D); Simba-B's fft D reuses it
+                    name: fft D
+                    model: Simba-L IN
+                    force: false
+                    dim0: 96 // 48 frequencies x (re, im)
+                    dim1: 48 // tokens (reduction)
+                    dim2: 512 // channels
+                    nb_tiles: 1
+                }
+            ]
+        }
+        {
+            app: double-gemm-conflict-free
+            params: [
+                { // 320 -> 512 downsample, was conv-downsample (1.7x slower per token, snax vsim 11-25)
+                    name: downsample C
+                    model: Simba-B IN
+                    force: false
+                    seqLen: 16 // x1.53125
+                    dModel: 2880 // = 9 * 320
+                    dInner: 528 // 24-column tiles, the only width that fits (451.5 KiB)
+                    nb_tiles: 22
+                }
+            ]
+        }
+        {
+            app: double-gemm-conflict-free
+            params: [
+                {
+                    name: P2 in proj B
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 400
+                    dModel: 192
+                    dInner: 384
+                    nb_tiles: 16
+                    dtRank: 24
+                }
+                {
+                    name: P2 out proj B
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 192
+                    dModel: 384
+                    dInner: 192
+                    nb_tiles: 8
+                    dtRank: 24
+                }
+                {
+                    name: P2 in proj C
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 96
+                    dModel: 384
+                    dInner: 768
+                    nb_tiles: 16
+                    dtRank: 24
+                }
+                {
+                    name: P2 out proj C
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 96
+                    dModel: 768
+                    dInner: 384
+                    nb_tiles: 8
+                    dtRank: 24
+                }
+                {
+                    name: P2 in proj D
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 32
+                    dModel: 768
+                    dInner: 1536
+                    nb_tiles: 32
+                    dtRank: 24
+                }
+                {
+                    name: downsample C
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 32
+                    dModel: 1536
+                    dInner: 768
+                    nb_tiles: 32
+                }
+                {
+                    name: head fc1
+                    model: FEMBA TUAR
+                    force: false
+                    seqLen: 48
+                    dModel: 384
+                    dInner: 264
+                    nb_tiles: 11
+                }
+            ]
+        }
+        {
+            app: P1-tiled-D
+            params: [
+                {
+                    name: P1 C
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 192
+                    dModel: 384
+                    dtRank: 24
+                    nb_tiles: 16
+                }
+                {
+                    name: P1 D
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 48
+                    dModel: 768
+                    dtRank: 24
+                    nb_tiles: 32
+                }
+            ]
+        }
+        {
+            app: suc-carry
+            params: [
+                {
+                    name: SUC B
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 784
+                    dModel: 192
+                    dtRank: 24
+                    nb_tiles: 1
+                    nb_l_tiles: 7
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                }
+                {
+                    name: SUC C
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 192
+                    dModel: 384
+                    dtRank: 24
+                    nb_tiles: 1
+                    nb_l_tiles: 3
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                }
+                {
+                    name: SUC D
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 48
+                    dModel: 768
+                    dtRank: 24
+                    nb_tiles: 1
+                    nb_l_tiles: 3
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                }
+            ]
+        }
+        {
+            app: main-tiled
+            params: [
+                {
+                    name: mamba
+                    model: FEMBA TUAR
+                    force: false
+                    seqLen: 80
+                    dModel: 384
+                    dtRank: 24
+                    nb_tiles: 16
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                }
+                {
+                    name: head mamba
+                    model: FEMBA TUAR
+                    force: false
+                    seqLen: 80
+                    dModel: 264
+                    dtRank: 24
+                    nb_tiles: 11
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                }
+            ]
+        }
+        {
+            app: rmsnorm-tiled
+            params: [
+                {
+                    name: merge+norm A
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 3136
+                    dModel: 192
+                    nb_tiles: 28
+                }
+                {
+                    name: merge+norm B
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 784
+                    dModel: 384
+                    nb_tiles: 7
+                }
+                {
+                    name: merge+norm C
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 192
+                    dModel: 768
+                    nb_tiles: 4
+                }
+                {
+                    name: merge+norm D
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 48
+                    dModel: 1536
+                    nb_tiles: 3
+                }
+                {
+                    name: rms D
+                    model: VMamba-Ti IN
+                    force: false
+                    seqLen: 48
+                    dModel: 768
+                    nb_tiles: 3
+                }
+                {
+                    name: rms
+                    model: FEMBA TUAR
+                    force: false
+                    seqLen: 80
+                    dModel: 384
+                    nb_tiles: 5
+                }
+                {
+                    name: head norm
+                    model: VideoMamba-Ti K400
+                    force: false
+                    seqLen: 16 // cls token
+                    dModel: 192
+                    nb_tiles: 1
+                }
+            ]
+        }
+        {
+            app: suc-carry
+            params: [
+                {
+                    name: SUC
+                    model: VideoMamba-Ti K400
+                    force: false
+                    seqLen: 3136 // 16 frames x 196 (+1 cls token), x2 directions
+                    dModel: 192
+                    dtRank: 24
+                    nb_tiles: 1
+                    nb_l_tiles: 28 // L_tile=112
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                }
+            ]
+        }
+        {
+            // y_fwd + flip(y_bwd) of the bidirectional scan
+            app: add-tiled
+            params: [
+                {
+                    name: merge
+                    model: VideoMamba-Ti K400
+                    force: false
+                    numElem: 100352 // per tile; x 12 tiles = 3136 x 384
+                    n_acc: 1 // SIMD generator arg, unused by the add
+                    nb_tiles: 12
+                }
+            ]
+        }
+        {
+            app: double-gemm-conflict-free
+            params: [
+                {
+                    name: head
+                    model: VideoMamba-Ti K400
+                    force: false
+                    seqLen: 16 // cls token
+                    dModel: 192
+                    dInner: 408 // 400 classes -> mult of 24
+                    nb_tiles: 17
+                }
+            ]
+        }
+        {
+            // Simba-S / Simba-B Cityscapes 1024x1024 (SegFormer): dims 64/128/320/448, Simba-L CS tiles
+            app: suc-carry
+            params: [
+                {
+                    name: SUC A
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 32768 // x2 -> 65536
+                    dModel: 72 // 64 -> mult of 24
+                    dtRank: 24
+                    nb_tiles: 1
+                    nb_l_tiles: 128 // L_tile=256
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                }
+                {
+                    name: SUC B
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 16384
+                    dModel: 144 // 128 -> mult of 24
+                    dtRank: 24
+                    nb_tiles: 1
+                    nb_l_tiles: 128 // L_tile=128
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                }
+                {
+                    name: SUC C
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 4096
+                    dModel: 336 // 320 -> mult of 24
+                    dtRank: 24
+                    nb_tiles: 1
+                    nb_l_tiles: 128 // L_tile=32
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                }
+                {
+                    name: SUC D
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 1024
+                    dModel: 456 // 448 -> mult of 24
+                    dtRank: 24
+                    nb_tiles: 1
+                    nb_l_tiles: 32 // L_tile=32
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                }
+            ]
+        }
+        {
+            app: P1-tiled-D
+            params: [
+                {
+                    name: P1 C
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 512 // x8 -> 4096
+                    dModel: 336
+                    dtRank: 24
+                    nb_tiles: 14 // dModel/24
+                }
+                {
+                    name: P1 D
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 256 // x4 -> 1024
+                    dModel: 456
+                    dtRank: 24
+                    nb_tiles: 19 // dModel/24
+                }
+            ]
+        }
+        {
+            app: double-gemm-conflict-free
+            params: [
+                { // z proj
+                    name: P2 in proj B
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 512 // x16 (kernel does 2x this L)
+                    dModel: 128
+                    dInner: 288
+                    dtRank: 24
+                    nb_tiles: 12 // dInner / 24 per tile
+                }
+                { // out proj
+                    name: P2 out proj B
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 256 // x32
+                    dModel: 256
+                    dInner: 144
+                    dtRank: 24
+                    nb_tiles: 6
+                }
+                { // z proj
+                    name: P2 in proj C
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 128 // x16
+                    dModel: 320
+                    dInner: 672
+                    dtRank: 24
+                    nb_tiles: 14 // dInner / 48 per tile
+                }
+                { // out proj
+                    name: P2 out proj C
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 64 // x32
+                    dModel: 640
+                    dInner: 336
+                    dtRank: 24
+                    nb_tiles: 7
+                }
+                { // z proj
+                    name: P2 in proj D
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 64 // x8
+                    dModel: 448
+                    dInner: 912
+                    dtRank: 24
+                    nb_tiles: 19 // dInner / 48 per tile
+                }
+                { // out proj
+                    name: P2 out proj D
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 64 // x8
+                    dModel: 896
+                    dInner: 456
+                    dtRank: 24
+                    nb_tiles: 19 // dInner / 24 per tile
+                }
+                {
+                    name: segformer A
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 128 // x256
+                    dModel: 64
+                    dInner: 528 // 512 -> mult of 48
+                    dtRank: 24
+                    nb_tiles: 11
+                }
+                {
+                    name: segformer B
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 128 // x64
+                    dModel: 128
+                    dInner: 528
+                    dtRank: 24
+                    nb_tiles: 11
+                }
+                {
+                    name: segformer C
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 64 // x32
+                    dModel: 320
+                    dInner: 528
+                    dtRank: 24
+                    nb_tiles: 11
+                }
+                {
+                    name: segformer D
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 64 // x8
+                    dModel: 448
+                    dInner: 528
+                    dtRank: 24
+                    nb_tiles: 11
+                }
+            ]
+        }
+        {
+            app: osgemm-tiled
+            params: [
+                {
+                    name: P2 in proj A
+                    model: Simba-L IN
+                    force: false
+                    dim0: 3136
+                    dim1: 96
+                    dim2: 192
+                    nb_tiles: 1
+                    nb_l_tiles: 7
+                    a_stationary: 0
+                }
+                {
+                    name: P2 out proj A
+                    model: Simba-L IN
+                    force: false
+                    dim0: 3136
+                    dim1: 192
+                    dim2: 96
+                    nb_tiles: 1
+                    nb_l_tiles: 7
+                    a_stationary: 0
+                }
+                {  // stage-D DFT / IDFT as one GEMM (as isgemm-tiled fft D); Simba-B's fft D reuses it
+                    name: fft D
+                    model: Simba-L IN
+                    force: false
+                    dim0: 96 // 48 frequencies x (re, im)
+                    dim1: 48 // tokens (reduction)
+                    dim2: 528 // 512 channels -> mult of 24
+                    nb_tiles: 4
+                    nb_l_tiles: 1
+                    a_stationary: 1
+                }
+                {
+                    name: downsample A
+                    model: Simba-L IN
+                    force: false
+                    dim0: 784
+                    dim1: 864 // = 9 * 96
+                    dim2: 192
+                    nb_tiles: 1
+                    nb_l_tiles: 7
+                    a_stationary: 0
+                }
+                {
+                    name: downsample B
+                    model: Simba-L IN
+                    force: false
+                    dim0: 192
+                    dim1: 1728 // = 9 * 192
+                    dim2: 384
+                    nb_tiles: 16
+                    nb_l_tiles: 1
+                    a_stationary: 1
+                }
+                {
+                    name: downsample C
+                    model: Simba-L IN
+                    force: false
+                    dim0: 48
+                    dim1: 3456 // = 9 * 384
+                    dim2: 528 // 512 -> mult of 24
+                    nb_tiles: 22
+                    nb_l_tiles: 1
+                    a_stationary: 1
+                }
+                {
+                    name: P2 in proj A
+                    model: Simba-S IN
+                    force: false
+                    dim0: 3136
+                    dim1: 64
+                    dim2: 144 // 128 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 7
+                    a_stationary: 0
+                }
+                {
+                    name: P2 out proj A
+                    model: Simba-S IN
+                    force: false
+                    dim0: 3136
+                    dim1: 128
+                    dim2: 72 // 64 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 7
+                    a_stationary: 0
+                }
+                {  // stage-D DFT / IDFT as one GEMM (as isgemm-tiled fft D)
+                    name: fft D
+                    model: Simba-S IN
+                    force: false
+                    dim0: 96 // 48 frequencies x (re, im)
+                    dim1: 48 // tokens (reduction)
+                    dim2: 456 // 448 channels -> mult of 24
+                    nb_tiles: 4
+                    nb_l_tiles: 1
+                    a_stationary: 1
+                }
+                {
+                    name: downsample A
+                    model: Simba-S IN
+                    force: false
+                    dim0: 784
+                    dim1: 576 // = 9 * 64
+                    dim2: 144 // 128 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 7
+                    a_stationary: 0
+                }
+                {
+                    name: downsample B
+                    model: Simba-S IN
+                    force: false
+                    dim0: 192
+                    dim1: 1152 // = 9 * 128
+                    dim2: 336 // 320 -> mult of 24
+                    nb_tiles: 7
+                    nb_l_tiles: 1
+                    a_stationary: 1
+                }
+                {
+                    name: downsample C
+                    model: Simba-S IN
+                    force: false
+                    dim0: 48
+                    dim1: 2880 // = 9 * 320
+                    dim2: 456 // 448 -> mult of 24
+                    nb_tiles: 10
+                    nb_l_tiles: 1
+                    a_stationary: 1
+                }
+                {
+                    name: P2 in proj A
+                    model: Simba-L CS
+                    force: false
+                    dim0: 4096 // x16 -> 65536
+                    dim1: 96
+                    dim2: 192
+                    nb_tiles: 1
+                    nb_l_tiles: 16
+                    a_stationary: 0
+                }
+                {
+                    name: P2 out proj A
+                    model: Simba-L CS
+                    force: false
+                    dim0: 4096 // x16 -> 65536
+                    dim1: 192
+                    dim2: 96
+                    nb_tiles: 1
+                    nb_l_tiles: 16
+                    a_stationary: 0
+                }
+                {
+                    name: P2 in proj B
+                    model: Simba-L CS
+                    force: false
+                    dim0: 1024 // x16 -> 16384
+                    dim1: 192
+                    dim2: 384
+                    nb_tiles: 1
+                    nb_l_tiles: 8
+                    a_stationary: 0
+                }
+                {
+                    name: P2 out proj B
+                    model: Simba-L CS
+                    force: false
+                    dim0: 1024 // x16 -> 16384
+                    dim1: 384
+                    dim2: 192
+                    nb_tiles: 1
+                    nb_l_tiles: 8
+                    a_stationary: 0
+                }
+                {
+                    name: P2 in proj C
+                    model: Simba-L CS
+                    force: false
+                    dim0: 512 // x8 -> 4096
+                    dim1: 384
+                    dim2: 768
+                    nb_tiles: 1
+                    nb_l_tiles: 8
+                    a_stationary: 0
+                }
+                {
+                    name: P2 out proj C
+                    model: Simba-L CS
+                    force: false
+                    dim0: 512 // x8 -> 4096
+                    dim1: 768
+                    dim2: 384
+                    nb_tiles: 1
+                    nb_l_tiles: 8
+                    a_stationary: 0
+                }
+                {
+                    name: P2 in proj D
+                    model: Simba-L CS
+                    force: false
+                    dim0: 256 // x4 -> 1024
+                    dim1: 512
+                    dim2: 1032 // 1024 -> mult of 24
+                    nb_tiles: 2
+                    nb_l_tiles: 4
+                    a_stationary: 0
+                }
+                {
+                    name: P2 out proj D
+                    model: Simba-L CS
+                    force: false
+                    dim0: 256 // x4 -> 1024
+                    dim1: 1024
+                    dim2: 528 // 512 -> mult of 24
+                    nb_tiles: 2
+                    nb_l_tiles: 4
+                    a_stationary: 0
+                }
+                {
+                    name: downsample A
+                    model: Simba-L CS
+                    force: false
+                    dim0: 1024 // x16 -> 16384
+                    dim1: 864 // = 9 * 96
+                    dim2: 192
+                    nb_tiles: 1
+                    nb_l_tiles: 8
+                    a_stationary: 0
+                }
+                {
+                    name: downsample B
+                    model: Simba-L CS
+                    force: false
+                    dim0: 256 // x16 -> 4096
+                    dim1: 1728 // = 9 * 192
+                    dim2: 384
+                    nb_tiles: 2
+                    nb_l_tiles: 8
+                    a_stationary: 0
+                }
+                {
+                    name: downsample C
+                    model: Simba-L CS
+                    force: false
+                    dim0: 256 // x4 -> 1024
+                    dim1: 3456 // = 9 * 384
+                    dim2: 528 // 512 -> mult of 24
+                    nb_tiles: 6
+                    nb_l_tiles: 16
+                    a_stationary: 0
+                }
+                {
+                    name: segformer A
+                    model: Simba-L CS
+                    force: false
+                    dim0: 2048 // x32 -> 65536
+                    dim1: 96
+                    dim2: 528 // 512 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 16
+                    a_stationary: 0
+                }
+                {
+                    name: segformer B
+                    model: Simba-L CS
+                    force: false
+                    dim0: 1024 // x16 -> 16384
+                    dim1: 192
+                    dim2: 528 // 512 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 8
+                    a_stationary: 0
+                }
+                {
+                    name: segformer C
+                    model: Simba-L CS
+                    force: false
+                    dim0: 512 // x8 -> 4096
+                    dim1: 384
+                    dim2: 528 // 512 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 4
+                    a_stationary: 0
+                }
+                {
+                    name: segformer D
+                    model: Simba-L CS
+                    force: false
+                    dim0: 512 // x2 -> 1024
+                    dim1: 512
+                    dim2: 528 // 512 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 8
+                    a_stationary: 0
+                }
+                {
+                    name: segformer E
+                    model: Simba-L CS
+                    force: false
+                    dim0: 1024 // x85 -> 87040
+                    dim1: 512
+                    dim2: 528 // 512 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 16
+                    a_stationary: 0
+                }
+                {
+                    name: downsample C
+                    model: Simba-B IN
+                    force: false
+                    dim0: 48
+                    dim1: 2880 // = 9 * 320
+                    dim2: 528 // 512 -> mult of 24
+                    nb_tiles: 11
+                    nb_l_tiles: 1
+                    a_stationary: 1
+                }
+                {
+                    name: P2 in proj B
+                    model: VMamba-Ti IN
+                    force: false
+                    dim0: 784
+                    dim1: 192
+                    dim2: 384
+                    nb_tiles: 1
+                    nb_l_tiles: 7
+                    a_stationary: 0
+                }
+                {
+                    name: P2 out proj B
+                    model: VMamba-Ti IN
+                    force: false
+                    dim0: 784
+                    dim1: 384
+                    dim2: 192
+                    nb_tiles: 1
+                    nb_l_tiles: 7
+                    a_stationary: 0
+                }
+                {
+                    name: P2 in proj C
+                    model: VMamba-Ti IN
+                    force: false
+                    dim0: 192
+                    dim1: 384
+                    dim2: 768
+                    nb_tiles: 1
+                    nb_l_tiles: 3
+                    a_stationary: 0
+                }
+                {
+                    name: P2 out proj C
+                    model: VMamba-Ti IN
+                    force: false
+                    dim0: 192
+                    dim1: 768
+                    dim2: 384
+                    nb_tiles: 1
+                    nb_l_tiles: 3
+                    a_stationary: 0
+                }
+                {
+                    name: P2 in proj D
+                    model: VMamba-Ti IN
+                    force: false
+                    dim0: 48
+                    dim1: 768
+                    dim2: 1536
+                    nb_tiles: 8
+                    nb_l_tiles: 1
+                    a_stationary: 1
+                }
+                {
+                    name: downsample C
+                    model: VMamba-Ti IN
+                    force: false
+                    dim0: 48
+                    dim1: 1536 // = 4 * 384
+                    dim2: 768
+                    nb_tiles: 8
+                    nb_l_tiles: 1
+                    a_stationary: 1
+                }
+                {
+                    name: head
+                    model: Simba-L K400
+                    force: false
+                    dim0: 784
+                    dim1: 512
+                    dim2: 408 // 400 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 7
+                    a_stationary: 0
+                }
+                {
+                    name: head fc1
+                    model: FEMBA TUAR
+                    force: false
+                    dim0: 80
+                    dim1: 384
+                    dim2: 264 // 256 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 1
+                    a_stationary: 0
+                }
+                {
+                    name: head
+                    model: VideoMamba-Ti K400
+                    force: false
+                    dim0: 16
+                    dim1: 192
+                    dim2: 408 // 400 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 1
+                    a_stationary: 0
+                }
+                {
+                    name: P2 in proj A
+                    model: Simba-S CS
+                    force: false
+                    dim0: 8192 // x8 -> 65536
+                    dim1: 64
+                    dim2: 144 // 128 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 32
+                    a_stationary: 0
+                }
+                {
+                    name: P2 out proj A
+                    model: Simba-S CS
+                    force: false
+                    dim0: 8192 // x8 -> 65536
+                    dim1: 128
+                    dim2: 72 // 64 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 32
+                    a_stationary: 0
+                }
+                {
+                    name: P2 in proj B
+                    model: Simba-S CS
+                    force: false
+                    dim0: 2048 // x8 -> 16384
+                    dim1: 128
+                    dim2: 264 // 256 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 16
+                    a_stationary: 0
+                }
+                {
+                    name: P2 out proj B
+                    model: Simba-S CS
+                    force: false
+                    dim0: 2048 // x8 -> 16384
+                    dim1: 256
+                    dim2: 144 // 128 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 16
+                    a_stationary: 0
+                }
+                {
+                    name: P2 in proj C
+                    model: Simba-S CS
+                    force: false
+                    dim0: 512 // x8 -> 4096
+                    dim1: 320
+                    dim2: 648 // 640 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 8
+                    a_stationary: 0
+                }
+                {
+                    name: P2 out proj C
+                    model: Simba-S CS
+                    force: false
+                    dim0: 512 // x8 -> 4096
+                    dim1: 640
+                    dim2: 336 // 320 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 8
+                    a_stationary: 0
+                }
+                {
+                    name: P2 in proj D
+                    model: Simba-S CS
+                    force: false
+                    dim0: 256 // x4 -> 1024
+                    dim1: 448
+                    dim2: 912 // 896 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 16
+                    a_stationary: 0
+                }
+                {
+                    name: P2 out proj D
+                    model: Simba-S CS
+                    force: false
+                    dim0: 256 // x4 -> 1024
+                    dim1: 896
+                    dim2: 456 // 448 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 16
+                    a_stationary: 0
+                }
+                {
+                    name: downsample A
+                    model: Simba-S CS
+                    force: false
+                    dim0: 1024 // x16 -> 16384
+                    dim1: 576 // = 9 * 64
+                    dim2: 144 // 128 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 8
+                    a_stationary: 0
+                }
+                {
+                    name: downsample B
+                    model: Simba-S CS
+                    force: false
+                    dim0: 512 // x8 -> 4096
+                    dim1: 1152 // = 9 * 128
+                    dim2: 336 // 320 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 32
+                    a_stationary: 0
+                }
+                {
+                    name: downsample C
+                    model: Simba-S CS
+                    force: false
+                    dim0: 256 // x4 -> 1024
+                    dim1: 2880 // = 9 * 320
+                    dim2: 456 // 448 -> mult of 24
+                    nb_tiles: 4
+                    nb_l_tiles: 16
+                    a_stationary: 0
+                }
+                {
+                    name: segformer A
+                    model: Simba-S CS
+                    force: false
+                    dim0: 2048 // x32 -> 65536
+                    dim1: 64
+                    dim2: 528 // 512 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 16
+                    a_stationary: 0
+                }
+                {
+                    name: segformer B
+                    model: Simba-S CS
+                    force: false
+                    dim0: 2048 // x8 -> 16384
+                    dim1: 128
+                    dim2: 528 // 512 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 16
+                    a_stationary: 0
+                }
+                {
+                    name: segformer C
+                    model: Simba-S CS
+                    force: false
+                    dim0: 512 // x8 -> 4096
+                    dim1: 320
+                    dim2: 528 // 512 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 4
+                    a_stationary: 0
+                }
+                {
+                    name: segformer D
+                    model: Simba-S CS
+                    force: false
+                    dim0: 512 // x2 -> 1024
+                    dim1: 448
+                    dim2: 528 // 512 -> mult of 24
+                    nb_tiles: 1
+                    nb_l_tiles: 8
+                    a_stationary: 0
+                }
+                {
+                    name: downsample C
+                    model: Simba-B CS
+                    force: false
+                    dim0: 256 // x4 -> 1024
+                    dim1: 2880 // = 9 * 320
+                    dim2: 528 // 512 -> mult of 24
+                    nb_tiles: 5
+                    nb_l_tiles: 16
+                    a_stationary: 0
+                }
+            ]
+        }
+        {
+            app: einfft-tiled
+            params: [
+                {
+                    name: einfft B
+                    model: Simba-L IN
+                    force: false
+                    seqLen: 784
+                    dModel: 192
+                    nb_tiles: 2
+                }
+                {
+                    name: einfft C
+                    model: Simba-L IN
+                    force: false
+                    seqLen: 192
+                    dModel: 384
+                    nb_tiles: 1
+                }
+                {
+                    name: einfft D
+                    model: Simba-L IN
+                    force: false
+                    seqLen: 48
+                    dModel: 576 // 512 -> dPerB mult of 24
+                    nb_tiles: 1
+                }
+                {
+                    name: einfft D
+                    model: Simba-S IN
+                    force: false
+                    seqLen: 48
+                    dModel: 480 // 448 -> dPerB mult of 24
+                    nb_tiles: 1
+                }
+                {
+                    name: einfft B
+                    model: Simba-L CS
+                    force: false
+                    seqLen: 1024 // x16 -> 16384
+                    dModel: 192
+                    nb_tiles: 2
+                }
+                {
+                    name: einfft C
+                    model: Simba-L CS
+                    force: false
+                    seqLen: 512 // x8 -> 4096
+                    dModel: 384
+                    nb_tiles: 4
+                }
+                {
+                    name: einfft D
+                    model: Simba-L CS
+                    force: false
+                    seqLen: 256 // x4 -> 1024
+                    dModel: 576 // 512 -> dPerB mult of 24
+                    nb_tiles: 2
+                }
+                {
+                    name: einfft D
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 256 // x4 -> 1024
+                    dModel: 480 // 448 -> dPerB mult of 24
+                    nb_tiles: 5
+                }
+            ]
+        }
+        {
+            app: add-tiled
+            params: [
+                {
+                    name: segformer sum
+                    model: Simba-L CS
+                    force: false
+                    numElem: 65536 // per tile; x 32 tiles = 4096 x 512
+                    n_acc: 1 // SIMD generator arg, unused by the add
+                    nb_tiles: 32
+                }
+            ]
+        }
+        {
+            app: p2-carry
+            params: [
+                {
+                    name: P2 A
+                    model: Simba-L IN
+                    force: false
+                    seqLen: 3136
+                    dModel: 96
+                    dtRank: 24
+                    nb_tiles: 1
+                    nb_l_tiles: 14
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                    out_proj: 0
+                }
+                {
+                    name: P2 A
+                    model: Simba-S IN
+                    force: false
+                    seqLen: 3136
+                    dModel: 72
+                    dtRank: 24
+                    nb_tiles: 1
+                    nb_l_tiles: 14
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                    out_proj: 0
+                }
+            ]
+        }
+        {
+            app: add-tiled
+            params: [
+                {
+                    name: segformer sum 4
+                    model: Simba-L CS
+                    force: false
+                    numElem: 32768
+                    n_acc: 1
+                    nb_tiles: 64
+                    nb_in: 4
                 }
             ]
         }

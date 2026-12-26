@@ -67,6 +67,14 @@ The osCore output `D_os` is spilled per tile; the isCore accumulator `CD_is` is 
 at the end for verification.
 
 
+## Full-layer program (`nb_chunks`)
+
+With `nb_chunks > 1` the app runs that many activation chunks back to back in one tile pipeline
+(each chunk replays the golden chunk). `A_os` and the `CD` accumulator ping-pong per chunk: the DM
+core scatters the next chunk's `A_os` and bias with its first tile and gathers `CD` with the spill of
+the chunk's last tile, so no chunk boundary stops the accelerator. The timed region covers all DMA,
+including the `A_os`/bias load and the `CD` gather.
+
 ## The same partition applied to EinFFT MLP
 
 `einfft-double-conflictfree` applies the identical skip-128 idea to the dual-core EinFFT
@@ -80,5 +88,36 @@ contention, so its scratch/bias/output buffers stay contiguous), but it reads ba
 dedicated `R7_bf16_skip`). Because the skip-128 map is a pure function of the logical offset, a
 reader striding differently from the writer still lands on the same physical bytes, so the read-back
 is correct regardless of the writer's beat stride.
+
+### One GEMM launch per branch
+
+`einfft-double-conflictfree` runs the four matmuls of a (layer, branch) in a single `IS_OSGEMM_NO_REQUANT` launch,
+with the golden data of `einfft-tiled-is-osgemm`.
+
+- **OS core** computes `[rr | ii]` as one GEMM with `N = 2·dPerB`. `R0` sweeps the whole activation
+  (`K·M` beats) per N-tile and uses its outermost loop to step from `x_re` to `x_im`; `R1` walks
+  `[W_re | W_im]` and `W0` writes `[rr | ii]` linearly. The three pairs are adjacent in the OS half.
+- **IS core** reduces over `K = 2·dPerB`: `R11` reads `[x_re_cv | x_im_cv]`, `R12` reads
+  `[W_im_is | W_re_is]`, and the psum seeded with `b_im` ends as `b_im + ri + ir`.
+- CSRs: `D_MODEL = D_FINAL = dPerB` (OS K, IS N and the SIMD `n_acc`), `D_INNER = 2·dPerB`.
+
+Since the OS core sees `2·dPerB/24 ≥ 2` N-tiles, `dModel = 96` (`dPerB = 24`) runs here. A weight
+tile of `24·dPerB` B is then no multiple of 128 B, so weights use 64 B pieces on the same 256 B
+centres (`w_block` in `data.h`; the DMA scatter and the `R1`/`R12` programs follow it).
+
+SimbaCore latches its mode at its own START while `R7`/`R13`/`W3` are routed by the latched mode, so
+on a mode change SimbaCore is started before the streamers (`gemm_start`, `simd_pulse`).
+
+### Launch chaining
+
+Each (layer, branch) is four launches: the GEMM, the two real-side SIMD passes and the imag narrow.
+Their streamer programs latch at START, so every program is written while the previous launch runs,
+and the next branch's GEMM program behind the imag narrow. Only the SimbaCore mode/shape CSRs, which
+must be written right before START
+([8 §1](08_performance_optimization.md#1-csr-preloading-during-busy-wait)), and the START pulses
+sit between launches.
+
+Both GEMM cores move one `16×24` block per 48 cycles at best (64-bit serial ports), so at
+`dPerB = 24` the launch is port-bound and takes about twice the MAC-bound time.
 
 

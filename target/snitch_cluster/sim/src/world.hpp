@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -30,6 +31,19 @@ class SimWorld : public World {
     uint32_t dma_submit(const DmaDesc& d, uint64_t at) override;
     uint32_t dma_busy(uint64_t at) override { return at < dma_busy_until_ ? 1 : 0; }
     uint32_t dma_completed_id(uint64_t at) override { return dma_txid_; }
+    // DMA traffic to/from L3 in bytes (MEMSIM_L3_BYTES). rd_zero: the part of rd that read all-zero data the program
+    // never wrote, i.e. zero inits from the data image (all-zero psum buffers), not tensors spilled earlier in the run.
+    struct L3Bytes {
+        uint64_t rd = 0, rd_zero = 0, wr = 0, l3_to_l3 = 0;
+    };
+    const L3Bytes& l3_bytes() const { return l3_bytes_; }
+    // TCDM traffic in bytes (MEMSIM_TCDM_BYTES, docs/memsim.md): port[osCore << 2 | suCore << 1 | isCore][port], the
+    // TCDM side of the DMA, and the accesses of ports the RTL AGU does not start (zero outer bound).
+    struct TcdmBytes {
+        uint64_t port[8][N_PORTS] = {{0}};
+        uint64_t dma_rd = 0, dma_wr = 0, idle_cfg = 0;
+    };
+    const TcdmBytes& tcdm_bytes() const { return tcdm_bytes_; }
 
     // ---- SNAX CSR window ----
     void snax_write(uint32_t csr, uint32_t val, uint64_t at) override;
@@ -137,6 +151,9 @@ class SimWorld : public World {
 
     SimbacoreCfg cfg_;
     uint32_t dma_txid_ = 0;
+    L3Bytes l3_bytes_;
+    TcdmBytes tcdm_bytes_;
+    std::unordered_set<uint32_t> l3_written_;  // 64 B lines of L3 a DMA has written
 
     // ---- accelerator timing state (per invocation) ----
     uint64_t accel_start_   = 0;  // cycle SIMBACORE_START was written
@@ -213,6 +230,7 @@ class SimWorld : public World {
     bool verify_       = false;                                           // run the integer layout cross-check
     bool verify_ran_   = false;                                           // datapath verify has run once
     bool layout_pass_  = true;                                            // running result
+    uint32_t prev_w0_base_ = 0;                                           // W0 (z) base of the previous invocation
     uint32_t golden_z_ = 0, golden_y_ = 0, golden_isc_ = 0;               // app FP8 goldens (.data)
     uint32_t dState_ = 0, xProjDim_ = 0, bc_pad_ = 0, dtRankUnroll_ = 0;  // SSM shape
     uint32_t golden_dtbc_ = 0, golden_sucx_ = 0;                          // P1-output goldens (dt_BC, conv_out=x)

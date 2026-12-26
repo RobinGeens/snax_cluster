@@ -17,7 +17,8 @@
 > [14. RMSNorm tiled](14_rmsnorm_tiled.md) ·
 > [15. p2-carry](15_p2_carry.md) ·
 > [20. Bank-conflict-free double GEMM](20_double_gemm_conflict_free.md) ·
-> [21. Conv downsample (im2col GEMM)](21_conv_downsample.md)
+> [21. Conv downsample (im2col GEMM)](21_conv_downsample.md) ·
+> [23. Add tiled](23_add_tiled.md)
 
 This folder describes, for every program under
 [target/snitch_cluster/sw/apps/](../../target/snitch_cluster/sw/apps/), the
@@ -35,14 +36,11 @@ for the exact streamer/CSR programming see the program sources.
 | App | What it does | Detail |
 | --- | --- | :---: |
 | `osgemm` | Single-shot OS-core `D = A·B` (ConvFormat output) | [1](01_oscore_kernels.md) |
-| `osgemm-tiled` | OS GEMM, output `N`-axis tiled | [1](01_oscore_kernels.md) |
-| `osgemm-tiled-async` | OS GEMM with the `A` input L-tiled into an async TCDM ring (input-side ring, paced by `R10`) | [9](09_async_tiling.md) |
+| `osgemm-tiled` | OS-core-only GEMM over activation chunks × weight tiles, the weights or the activations resident, each operand read from L3 as few times as the TCDM allows (the energy counterpart of `double-gemm-conflict-free`, `isgemm-tiled` and `conv-downsample`) | [1](01_oscore_kernels.md) |
 | `isgemm` | Single-shot IS-core `D = C + A·B` (psum read-back) | [2](02_iscore_kernels.md) |
 | `isgemm-tiled` | IS GEMM, `K`-axis accumulating tiles | [2](02_iscore_kernels.md) |
-| `isgemm-tiled-async` | IS GEMM with the PSUM streamed through an async output-side ring (paced by `ISCORE_TILE_CNT`) | [9](09_async_tiling.md) |
 | `is-osgemm` | OS + IS GEMM concurrently in one un-tiled `IS_OSGEMM` kernel *(inactive)* | [2](02_iscore_kernels.md) |
 | `is-osgemm-tiled` | Same, dInner-tiled and double-buffered | [2](02_iscore_kernels.md) |
-| `is-osgemm-tiled-async` | Both async rings live at once (A-input refill + PSUM spill/reload), double-paced | [9](09_async_tiling.md) |
 | `double-gemm-conflict-free` | `is-osgemm-tiled`'s parallel OS+IS GEMMs with a bank-partitioned skip-128 layout (OS → banks 0-15, IS → banks 16-31), eliminating cross-core bank contention | [20](20_double_gemm_conflict_free.md) |
 | `conv-downsample` | 3×3 stride-2 Conv2d (SiMBA downsample) as an im2col GEMM, IS-core tiled over the reduction axis `dModel = 9·Cin` | [21](21_conv_downsample.md) |
 
@@ -54,6 +52,7 @@ for the exact streamer/CSR programming see the program sources.
 | `rmsnorm` | RMSNorm fused into 6 SIMD launches | [3](03_simd_kernels.md) |
 | `rmsnorm-tiled` | RMSNorm seqLen-tiled for long sequences (per-launch overhead dominated) | [14](14_rmsnorm_tiled.md) |
 | `batchnorm` | Folded BatchNorm + ReLU (`ReLU(x·scale + shift)`) in 2 SIMD passes; SegFormer ConvModule tail | [3](03_simd_kernels.md) |
+| `add-tiled` | Element-wise FP8 add of two large tensors, tiled and double-buffered; merges the two scan directions of a bidirectional Mamba block | [23](23_add_tiled.md) |
 
 ### Mamba main
 
@@ -62,6 +61,7 @@ for the exact streamer/CSR programming see the program sources.
 | `main` | Mamba block, P1 → P2, un-tiled | [4](04_mamba_main.md) |
 | `main-full` | `main` with full-size params | [4](04_mamba_main.md) |
 | `main-tiled` | Both P dInner-tiled (`x`/`z`/`y` staged via L3) | [4](04_mamba_main.md) |
+| `main-tiled-unfused` | `main-tiled` without layer fusion: P2 as three passes (OS-core, Switch-core and SUC, IS-core) over all tiles, `z` and `y` through L3 | [4](04_mamba_main.md) |
 | `main-tiled-oscore` | `main-tiled` + async L-tiling of `oscore_in` (input ring) | [4](04_mamba_main.md) · [9](09_async_tiling.md) |
 | `main-tiled-iscore` | `main-tiled` + async L-tiling of the IS-core output psum of P1 (P2 is still in full) | [9](09_async_tiling.md) |
 | `P1-tiled-D` | P1 alone, dInner-tiled | [4](04_mamba_main.md) |
@@ -69,10 +69,8 @@ for the exact streamer/CSR programming see the program sources.
 | `suc-only` | Stand-alone SUC probe / `BC` bank-conflict demo | [4](04_mamba_main.md) |
 | `SUC-tiled` | SUC only, dInner-tiled | [4](04_mamba_main.md) |
 | `suc-async` | SUC only, async rings on `BC`, `x`, `z`, `y` (`dt` full) | [12](12_suc_async.md) |
-| `suc-async-dt` | `suc-async` plus an async `dt` ring; for the largest `seqLen` | [12](12_suc_async.md) |
 | `suc-carry` | SUC only, L-tiled with on-chip state carry (no `BC` ring); double-buffered | [13](13_suc_carry.md) |
-| `P2-async-OS-no-IS` | P2 minus the IS-core; `oscore_in` async input ring | [4](04_mamba_main.md) · [9](09_async_tiling.md) |
-| `p2-carry` | Full P2 sequence-tiled with SSM state carry (no async rings) + fused output projection; replaces `P2-async-OS-no-IS` + a separate out-proj | [15](15_p2_carry.md) |
+| `p2-carry` | Full P2 sequence-tiled with SSM state carry (no async rings) + fused output projection | [15](15_p2_carry.md) |
 
 ### FFT
 
@@ -82,10 +80,8 @@ for the exact streamer/CSR programming see the program sources.
 | `fft-tiled` | 2-way DFT, Phase A dModel-tiled + Phase B K-tiled | [5](05_fft.md) |
 | `fft-3way` | 3-way partitioned DFT | [5](05_fft.md) |
 | `fft-3way-tiled` | 3-way DFT, outer dModel-tile + inner l3-tile loop (`L3 > seqLenUnroll`), all on-chip | [5](05_fft.md) |
-| `fft-3way-tiled-async` | 3-way DFT streaming the `L3` axis through L3 (H2 + psum) for long sequences | [5](05_fft.md) |
 | `fft-3way-L8` | 3-way DFT with a factor-8 axis (`L3 < seqLenUnroll`), via `m3` padding | [5](05_fft.md) |
 | `fft-4way` | 4-way partitioned DFT (kernel-validation harness, every buffer resident) | [5](05_fft.md) |
-| `fft-4way-tiled-async` | 4-way DFT, l3-streamed for `L = 16⁴`+ (per-`l3`-tile staging DMA gathers `m3` into K-position; partition 3 stays TCDM-resident) *(inactive)* | [5](05_fft.md) |
 
 ### EinFFT MLP
 
@@ -94,7 +90,7 @@ for the exact streamer/CSR programming see the program sources.
 | `einfft` | Un-tiled 2-layer EinFFT MLP (OS-core matmuls + SIMD fuse) | [6](06_einfft_mlp.md) |
 | `einfft-tiled` | Same, OS-core **N-axis** tiled (per-tile SIMD fuse) | [6](06_einfft_mlp.md) |
 | `einfft-tiled-is-osgemm` | Splits the 4 matmuls by complex side across OS + IS cores (`IS_OSGEMM`) | [6](06_einfft_mlp.md#69-dual-core-variant-einfft-tiled-is-osgemm) |
-| `einfft-double-conflictfree` | Same, with the skip-128 bank partition (OS real side → banks 0-15, IS imag side → banks 16-31) so the two cores' GEMM streamers never collide | [20](20_double_gemm_conflict_free.md#the-same-partition-applied-to-einfft-mlp) |
+| `einfft-double-conflictfree` | Same, with the skip-128 bank partition (OS real side → banks 0-15, IS imag side → banks 16-31) so the two cores' GEMM streamers never collide, and all four matmuls of a branch in one launch; runs `dModel=96` | [20](20_double_gemm_conflict_free.md#the-same-partition-applied-to-einfft-mlp) |
 
 ### VMamba SS2D
 
@@ -126,8 +122,7 @@ These constraints are baked into the hardware and shape every program.
    last-iteration in every tile and corrupts the requant timing.
 5. **Inter-stage byte reorders must be folded into streamer programming.**
    Scalar reorders over TCDM via Snitch are too slow; the only exception is
-   `fft-4way`'s `reorder2` validation harness (the async variant folds it into
-   DMA staging).
+   `fft-4way`'s `reorder2` validation harness.
 6. **Padding is the programmer's responsibility** unless an explicit hardware
    helper does it (e.g., `ISGEMM_SQ` pads the input internally; the weight
    must still be pre-padded).

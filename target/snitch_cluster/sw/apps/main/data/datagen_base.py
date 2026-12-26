@@ -71,7 +71,7 @@ class DataGeneratorBase(ABC):
         return "\n".join(self.lines_params + self.lines_data)
 
     def format(self, type: str, var_name: str, value: int):
-        self.lines_params.append(format_scalar_definition(type, var_name, value))
+        self.lines_params.append("static const " + format_scalar_definition(type, var_name, value))
 
     def format_int(self, value: int):
         """Format `value` as integer. The name will be the variable name in the caller's scope."""
@@ -133,8 +133,8 @@ class DataGeneratorBase(ABC):
         #     self.format("uint32_t", f"M{mode_id}_{streamer_name}_tb{i}", bounds[i])
         #     self.format("uint32_t", f"M{mode_id}_{streamer_name}_ts{i}", strides[i])
         # Group values into array
-        self.lines_params += [f"int32_t M{mode_id}_{streamer_name}_tb[] = {{{', '.join(map(str, bounds))}}};"]
-        self.lines_params += [f"int32_t M{mode_id}_{streamer_name}_ts[] = {{{', '.join(map(str, strides))}}};"]
+        self.lines_params += [f"static const int32_t M{mode_id}_{streamer_name}_tb[] = {{{', '.join(map(str, bounds))}}};"]
+        self.lines_params += [f"static const int32_t M{mode_id}_{streamer_name}_ts[] = {{{', '.join(map(str, strides))}}};"]
 
     def format_spatial_strides(self, streamer_name: str, mode_id: int, strides: list[int]):
         assert isinstance(strides, list), f"{streamer_name}: Spatial strides must be a list, got {type(strides)}"
@@ -144,7 +144,7 @@ class DataGeneratorBase(ABC):
             raise ValueError(f"{streamer_name}: Must have 1 spatial stride, got {len(strides)}")
 
         # self.format("uint32_t", f"M{mode_id}_{streamer_name}_ss0", stride)
-        self.lines_params += [f"int32_t M{mode_id}_{streamer_name}_ss[] = {{{', '.join(map(str, strides))}}};"]
+        self.lines_params += [f"static const int32_t M{mode_id}_{streamer_name}_ss[] = {{{', '.join(map(str, strides))}}};"]
 
     def _read_data_int(self, filename: str):
         """Read a vec of uint32 values from a binary file (little-endian)."""

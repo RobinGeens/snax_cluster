@@ -5,11 +5,8 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# Bank-conflict-free variant of einfft-tiled-is-osgemm. Identical arithmetic and
-# golden data, but every buffer touched by the two parallel IS_OSGEMM cores uses
-# the bank-partitioned skip-128 layout so the OS-core (real side) lives in TCDM
-# banks 0-15 and the IS-core (imag side) in banks 16-31.
-# See docs/dataflow/20_double_gemm_conflict_free.md.
+# Datagen for einfft-double-conflictfree: the golden data of einfft-tiled-is-osgemm, with the four matmuls
+# of a branch in one IS_OSGEMM launch. See docs/dataflow/06_einfft_mlp.md.
 
 import pathlib
 import sys
@@ -30,31 +27,31 @@ from datagen_cli import main as datagen_cli_main  # type: ignore[import]
 SKIP_BLOCK = 128
 
 
-def skip128(bounds, strides):
+def skip128(bounds, strides, block=SKIP_BLOCK):
     """Rewrite a streamer (temporal bounds + byte strides, dim0 = contiguous beat sweep)
-    into the bank-partitioned skip-128 access pattern: dim0 is split so it sweeps exactly
-    one 128 B block, then the block stride and every original outer stride are doubled.
+    into the bank-partitioned skip access pattern: dim0 is split so it sweeps exactly
+    one `block` (128 B, or 64 B for buffers that are no multiple of 128 B), the blocks sit
+    on 256 B centres and every original outer stride is scaled by 256 / block.
     Keeps every access of this streamer inside its 16-bank half. Drop trailing bound-1
     loop dims before calling so the split does not overflow the 4-dim AGU budget.
     """
     s0 = strides[0]
-    assert SKIP_BLOCK % s0 == 0, f"beat stride {s0} must divide {SKIP_BLOCK}"
-    inner = SKIP_BLOCK // s0  # beats per 128 B block
+    assert block % s0 == 0, f"beat stride {s0} must divide {block}"
+    inner = block // s0  # beats per block
     assert bounds[0] % inner == 0, f"dim0 bound {bounds[0]} not divisible by {inner}"
     blocks = bounds[0] // inner
     new_bounds = [inner, blocks]
-    new_strides = [s0, 2 * SKIP_BLOCK]  # block stride 128 -> physical 256
+    new_strides = [s0, 2 * SKIP_BLOCK]
     for b, s in zip(bounds[1:], strides[1:]):
-        assert s % SKIP_BLOCK == 0 or s == 0, f"outer stride {s} must be a multiple of {SKIP_BLOCK}"
+        assert s % block == 0 or s == 0, f"outer stride {s} must be a multiple of {block}"
         new_bounds.append(b)
-        new_strides.append(2 * s)
+        new_strides.append(2 * SKIP_BLOCK // block * s)
     assert len(new_bounds) <= 4, f"skip-128 needs {len(new_bounds)} loop dims (max 4)"
     return new_bounds, new_strides
 
 
 class DataGenerator(DataGeneratorBase):
-    # Shares all golden data with einfft-tiled-is-osgemm (identical arithmetic); only the
-    # on-chip layout differs, so the sbt generator output dir stays einfft-tiled-is-osgemm.
+    # Shares all golden data with einfft-tiled-is-osgemm, so the sbt output dir stays that app's.
     APP_NAME = "einfft-tiled-is-osgemm"
     NB_BRANCHES = 4
     TCDM_BYTES = 512 * 1024
@@ -139,28 +136,34 @@ class DataGenerator(DataGeneratorBase):
 
         M = seqLen // Mu
         K_os = dPerB
-        N_os = dPerB // Nu  # full N (no tiling); requires >= 2
-        assert N_os >= 2, f"OSGEMM needs N = dPerB/Nu = {N_os} >= 2; raise dModel"
+        N_os = dPerB // Nu  # N tiles of one matmul
         downsized_K = int(K_os / b_downsize_factor)
         assert downsized_K == K_os / b_downsize_factor
+        len_x_branch = seqLen * dPerB * FP8 // 8
+        # A weight tile that is no multiple of 128 B takes 64 B blocks.
+        w_tile_bytes = downsized_K * b_in_width // 8
+        w_block = SKIP_BLOCK if w_tile_bytes % SKIP_BLOCK == 0 else SKIP_BLOCK // 2
+        assert w_tile_bytes % w_block == 0, f"weight tile {w_tile_bytes} B not a multiple of {w_block} B"
 
+        # One launch computes [rr | ii]: the outermost R0 loop steps from x_re to x_im while R1 and W0
+        # walk [W_re | W_im] and [rr | ii] linearly.
         os_streamers = {
-            "R0": skip128([K_os, M, N_os], [a_in_width // 8, K_os * a_in_width // 8, 0]),
-            "R1": skip128([downsized_K, M, N_os], [b_in_width // 8, 0, downsized_K * b_in_width // 8]),
-            "W0": skip128([(d_array_width // oscore_serial_width) * M * N_os], [oscore_serial_width // 8]),
+            "R0": skip128([K_os * M, N_os, 2], [a_in_width // 8, 0, len_x_branch]),
+            "R1": skip128([downsized_K, M, 2 * N_os], [b_in_width // 8, 0, w_tile_bytes], w_block),
+            "W0": skip128([(d_array_width // oscore_serial_width) * M * 2 * N_os], [oscore_serial_width // 8]),
         }
 
         # ============================ IS-core (imag side) =====================
         a_in_width_is = Mu * Nu * FP8
         assert a_in_width_is % iscore_serial_width == 0
-        K_t = dPerB // Nu  # IS reduction unrolled over Nu, full (no tiling)
+        K_t = 2 * dPerB // Nu  # IS reduction over [x_re | x_im], unrolled over Nu
         downsized_dFinal = int(dPerB / b_downsize_factor)
         assert downsized_dFinal == dPerB / b_downsize_factor
 
         psum_bounds_and_strides = ([M * dPerB, K_t], [Mu * BF16 // 8, 0])
         is_streamers = {
             "R11": skip128([K_t * M * (a_in_width_is // iscore_serial_width)], [iscore_serial_width // 8]),
-            "R12": skip128([downsized_dFinal, M, K_t], [b_in_width // 8, 0, downsized_dFinal * b_in_width // 8]),
+            "R12": skip128([downsized_dFinal, M, K_t], [b_in_width // 8, 0, w_tile_bytes], w_block),
             "R13": skip128(*psum_bounds_and_strides),
             "W3": skip128(*psum_bounds_and_strides),
         }
@@ -201,7 +204,6 @@ class DataGenerator(DataGeneratorBase):
         streamers = {**os_streamers, **is_streamers, **simd_streamers}
 
         # ============================ Buffer sizes ============================
-        len_x_branch = seqLen * dPerB * FP8 // 8
         len_w_branch = dPerB * dPerB * FP8 // 8
         len_d = seqLen * dPerB * FP8 // 8  # OS scratch (rr/ii) ConvFormat FP8
         len_cd = seqLen * dPerB * BF16 // 8  # IS scratch (ri/ir) BF16
@@ -211,7 +213,7 @@ class DataGenerator(DataGeneratorBase):
         len_bias_im_branch = seqLen * dPerB * BF16 // 8  # full flattenCD bias
 
         # skip-128 layout requires every DMA'd skip buffer to be a whole number of 128 B blocks.
-        for nm, ln in (("x_branch", len_x_branch), ("w_branch", len_w_branch), ("cd", len_cd)):
+        for nm, ln in (("x_branch", len_x_branch), ("cd", len_cd)):
             assert ln % SKIP_BLOCK == 0, f"skip buffer {nm} length {ln} not a multiple of {SKIP_BLOCK}"
 
         len_x = nBranches * len_x_branch
@@ -261,6 +263,7 @@ class DataGenerator(DataGeneratorBase):
             "dPerB": dPerB,
             "length_x_branch": len_x_branch,
             "length_w_branch": len_w_branch,
+            "w_block": w_block,
             "length_d": len_d,
             "length_cd": len_cd,
             "length_bf16": len_bf16,
@@ -283,6 +286,9 @@ class DataGenerator(DataGeneratorBase):
         }
 
         self.build_mode(mode_id, streamers, scalars=scalars, test_data=test_data, tests=tests)
+        # Chunks run back to back in one pipeline (the full-layer program); each replays the golden chunk.
+        if "nb_chunks" not in self.kwargs:
+            self.format("uint32_t", "nb_chunks", 1)
 
         for name in bias_names_re:
             self.format_vector("uint16_t", f"M{mode_id}_{name}_mini", bias_re_mini[name])

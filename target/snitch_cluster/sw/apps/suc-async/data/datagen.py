@@ -101,8 +101,8 @@ class DataGenerator(_main_tiled_datagen.DataGenerator):
         # R2 (dt) packed, sized for one dInner tile (L-window stride dt_win, not comb_win).
         r2_tb = [self.dtRank * FP8 // self.switchcore_width, su, self.seqLen // su, dInner_tile // self.convUnroll]
         r2_ts = [pad_win((self.switchcore_width // 8) * su), BANK_BYTES, dt_win, 0]
-        self.lines_params.append(f"int32_t M2_R2_tb_packed[] = {{{', '.join(map(str, r2_tb))}}};")
-        self.lines_params.append(f"int32_t M2_R2_ts_packed[] = {{{', '.join(map(str, r2_ts))}}};")
+        self.lines_params.append(f"static const int32_t M2_R2_tb_packed[] = {{{', '.join(map(str, r2_tb))}}};")
+        self.lines_params.append(f"static const int32_t M2_R2_ts_packed[] = {{{', '.join(map(str, r2_ts))}}};")
 
         # R7 (BC) ring: inner dim walks nb_slots abutting slots, stride-0 wrap cycles L-tiles + broadcast.
         r7_tb = [
@@ -112,8 +112,8 @@ class DataGenerator(_main_tiled_datagen.DataGenerator):
             (nb_l_tiles * broadcast) // nb_slots,
         ]
         r7_ts = [pad_win((2 * self.suc_serial_width_BC // 8) * su), BANK_BYTES, bc_win, 0]
-        self.lines_params.append(f"int32_t M2_R7_tb_ring[] = {{{', '.join(map(str, r7_tb))}}};")
-        self.lines_params.append(f"int32_t M2_R7_ts_ring[] = {{{', '.join(map(str, r7_ts))}}};")
+        self.lines_params.append(f"static const int32_t M2_R7_tb_ring[] = {{{', '.join(map(str, r7_tb))}}};")
+        self.lines_params.append(f"static const int32_t M2_R7_ts_ring[] = {{{', '.join(map(str, r7_ts))}}};")
 
         # R9 (x) / R10 (z) / W2 (y) compact per-subtile rings: one subtile-window per slot, same visit
         # schedule / R11 gauge as BC. See 12_suc_async.md.

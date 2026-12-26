@@ -8,6 +8,10 @@ params_in.hjson as a read-only base + the config overrides), builds the app's
 PARAMS_IN env var, stages the .elf to a unique path, then launches the vsim. The
 tracked params_in.hjson is never modified. Each run gets its own log file.
 
+Hardware: the jobs only rebuild their app; run scripts/build_sim.sh before a batch
+run so the RTL, runtime libs and vsim are current. The datagen cache is dropped
+whenever the chisel-ssm revision changes.
+
 Scheduling:
   * A build's slow part is the chisel-ssm/sbt datagen, and only its *first*
     occurrence for a given data shape pays it -- the result is cached under
@@ -25,8 +29,8 @@ Scheduling:
     builds wait behind that app's slow datagen, but every other app proceeds.
   * Sims run concurrently, bounded by `max_parallel` (the OOM knob).
   * A build does not wait for its sim to finish before the next build starts.
-  * Robustness: regression_test.sh shares the run lock (never two heavy runs at
-    once); every child runs in its own recorded process group; a watchdog reaps
+  * Robustness: one batch run at a time (flock; regression_test.sh builds in its own
+    clone and has its own lock); every child runs in its own recorded process group; a watchdog reaps
     everything if the orchestrator dies uncleanly (kill -9/OOM); per-sim ulimits
     (vsim_vmem_gb / vsim_fsize_gb) contain runaway sims; leftovers of dead runs
     are swept at startup.
@@ -131,6 +135,8 @@ VSIM_BIN = "bin/snitch_cluster.vsim"
 # podman, no license, orders of magnitude faster). Run per job alongside the
 # vsim; its Simbacore/Snitch/error lines are scraped into the report's Model cols.
 MEMSIM_BIN = "bin/snitch_cluster.memsim"
+# chisel-ssm revision the datagen cache was filled with (the cache key is data shape only).
+DATAGEN_CACHE_REV = ".datagen_cache/.chisel_ssm_rev"
 
 
 def repo_root():
@@ -174,9 +180,8 @@ class BatchRun:
         self.cluster = os.path.join(self.root, "target", "snitch_cluster")
         # Only ONE batch run may run at a time: concurrent batch runs share each
         # app's build dir, the chisel-ssm/sbt datagen cache and the root
-        # report.json -- running two corrupts builds and results.
-        # regression_test.sh takes the SAME lock (flock) for its whole run:
-        # a concurrent batch + regression run once overloaded the whole server.
+        # report.json -- running two corrupts builds and results. (regression_test.sh
+        # builds in its own clone and has its own lock, so it may run alongside.)
         # The OS releases the lock automatically if we die. --remodel
         # skips it: it neither builds, vsims, nor touches params_in, and the report
         # is rewritten atomically, so it is safe alongside a live run.
@@ -188,9 +193,9 @@ class BatchRun:
             except OSError:
                 held = open(os.path.join(self.root, ".batch_run.lock")).read().strip()
                 sys.exit(
-                    f"Another batch or regression run is already active ({held or '?'}). "
-                    f"Refusing to start a second one -- concurrent runs corrupt shared "
-                    f"state and overload the server. Lock: {self.root}/.batch_run.lock"
+                    f"Another batch run is already active ({held or '?'}). "
+                    f"Refusing to start a second one -- concurrent batch runs corrupt shared "
+                    f"state. Lock: {self.root}/.batch_run.lock"
                 )
             self._lock_fd.seek(0)
             self._lock_fd.truncate()
@@ -820,8 +825,8 @@ class BatchRun:
         """Kill leftovers of previous runs that died without cleanup (the vector for
         stale make/vsim processes piling up server-wide): process groups recorded in
         old rundirs' .pgids files that still contain our tools, and batch/regression
-        build containers whose owning PID is dead. Runs under the exclusive lock, so
-        nothing matching can belong to a live run."""
+        build containers whose owning PID is dead. The lock excludes other batch runs and
+        the dead-owner check spares a concurrently running regression test."""
         out_root = os.path.dirname(self.rundir)
         swept = 0
         for d in sorted(os.listdir(out_root)):
@@ -875,6 +880,24 @@ class BatchRun:
             start_new_session=True,
         )
 
+    def _ensure_datagen_cache_rev(self):
+        """Drop the datagen cache if it was filled by another chisel-ssm revision: its key
+        is the data shape only, so stale golden data/mode words would otherwise hit."""
+        rev = subprocess.check_output(["git", "-C", self.chisel, "rev-parse", "HEAD"]).decode().strip()
+        marker = os.path.join(self.cluster, DATAGEN_CACHE_REV)
+        try:
+            with open(marker) as f:
+                if f.read() == rev:
+                    return
+        except OSError:
+            pass
+        cache = os.path.dirname(marker)
+        print(f"[batch_run] datagen cache not from chisel-ssm {rev[:8]}: clearing {cache}")
+        shutil.rmtree(cache, ignore_errors=True)
+        os.makedirs(cache)
+        with open(marker, "w") as f:
+            f.write(rev)
+
     # --- driver ---
     def run(self):
         # Cancelling the orchestrator (Ctrl-C, kill, or tmux kill-pane/SIGHUP)
@@ -887,6 +910,7 @@ class BatchRun:
 
         self._sweep_stale()
         self._start_watchdog()
+        self._ensure_datagen_cache_rev()
         self._order = self._build_order()
         builder = threading.Thread(target=self.build_worker, daemon=True)
         builder.start()

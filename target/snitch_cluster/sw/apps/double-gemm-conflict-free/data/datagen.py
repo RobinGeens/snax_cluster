@@ -91,6 +91,9 @@ class DataGenerator(DataGeneratorBase):
         self.format("uint32_t", "IS_OSGEMM_NO_REQUANT", iosgemm_no_requant)
         dInner_tile = self.kwargs["dInner"] // self.kwargs["nb_tiles"]
         self.format("uint32_t", "dInner_tile", dInner_tile)
+        # Activation chunks run back to back (the full-layer program); each one replays the golden chunk.
+        if "nb_chunks" not in self.kwargs:
+            self.format("uint32_t", "nb_chunks", 1)
 
     def build_osgemm_data(self):
         """OSGEMM (mode 3): A_os(seqLen x dModel) x B_os(dModel x dInner) = D_os(seqLen x dInner).

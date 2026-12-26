@@ -49,10 +49,32 @@ uint32_t SimWorld::dma_submit(const DmaDesc& d, uint64_t at) {
     // Functional: move the bytes now (data correct immediately).
     std::vector<uint8_t> buf(d.size);
     uint32_t rows = d.is_2d ? d.repeat : 1;
+    bool zero     = true;
     for (uint32_t r = 0; r < rows; r++) {
         mem->read(src + r * d.src_stride, buf.data(), d.size);
         mem->write(dst + r * d.dst_stride, buf.data(), d.size);
+        zero = zero && std::all_of(buf.begin(), buf.end(), [](uint8_t b) { return b == 0; });
     }
+    // L3 traffic (MEMSIM_L3_BYTES)
+    uint64_t bytes = (uint64_t)d.size * rows;
+    if (d.src_is_l3 && d.dst_is_l3) {
+        l3_bytes_.l3_to_l3 += bytes;
+    } else if (d.src_is_l3) {
+        l3_bytes_.rd += bytes;
+        bool fresh = true;  // no line of the source written by a DMA earlier in the run
+        for (uint32_t r = 0; zero && fresh && r < rows; r++)
+            for (uint32_t l = (src + r * d.src_stride) >> 6; fresh && l <= (src + r * d.src_stride + d.size - 1) >> 6; l++)
+                fresh = !l3_written_.count(l);
+        if (zero && fresh) l3_bytes_.rd_zero += bytes;
+    } else if (d.dst_is_l3) {
+        l3_bytes_.wr += bytes;
+    }
+    if (!d.src_is_l3) tcdm_bytes_.dma_rd += bytes;  // MEMSIM_TCDM_BYTES: the TCDM side(s) of the copy
+    if (!d.dst_is_l3) tcdm_bytes_.dma_wr += bytes;
+    if (d.dst_is_l3 && d.size > 0)
+        for (uint32_t r = 0; r < rows; r++)
+            for (uint32_t l = (dst + r * d.dst_stride) >> 6; l <= (dst + r * d.dst_stride + d.size - 1) >> 6; l++)
+                l3_written_.insert(l);
     // Timing: single channel, 64 B/beat. First transfer of a chain pays the
     // first-beat latency; back-to-back transfers pipeline (bus-bound on beats).
     uint64_t beats      = ((uint64_t)d.size * rows + 63) / 64;
@@ -198,6 +220,21 @@ uint32_t SimWorld::snax_read(uint32_t csr, uint64_t at, bool& is_poll) {
 
 void SimWorld::run_invocation(uint64_t at) {
     decode_ports();
+    // MEMSIM_TCDM_BYTES: the TCDM words each started port moves in this invocation (see TcdmBytes), per enabled-unit
+    // set (the MODE bits decoded below)
+    const int units = (int)((cfg_.mode >> 19) & 7);
+    for (int p = 0; p < N_PORTS; p++) {
+        const Agu& a = ports_[p];
+        if (!a.enabled) continue;
+        uint64_t steps = 1;
+        bool started = true;
+        for (int d = 0; d < 4; d++) {
+            started = started && a.t_bound[d] != 0;
+            if (d == 0 && p < N_READERS && a.t_stride[0] == 0) continue;  // read once, replayed
+            steps *= a.t_bound[d] ? (uint64_t)a.t_bound[d] : 1;
+        }
+        (started ? tcdm_bytes_.port[units][p] : tcdm_bytes_.idle_cfg) += steps * PORT_NCH[p] * 8;
+    }
     // Fresh per-invocation DMA-contention state: DMAs the SW launches during this invocation
     // (recorded in dma_submit) are folded in by finalize_p2() on the first SIMBACORE_BUSY read.
     inv_dma_.clear();
@@ -442,6 +479,7 @@ void SimWorld::run_invocation(uint64_t at) {
         verify_ran_ = true;
         verify_datapath();
     }
+    if (ports_[14].enabled) prev_w0_base_ = (uint32_t)ports_[14].base;
 
     if (std::getenv("MEMSIM_ACC"))
         std::fprintf(stderr,
@@ -705,9 +743,10 @@ void SimWorld::verify_datapath() {
         }
     bool discriminates = fault_bad > 0;  // the fault must corrupt some values
 
-    // Producer/consumer: R10 (SUC z reader) base must match W0 (z writer) base,
-    // i.e. the consumer reads the buffer the producer wrote.
-    bool pc_ok = !ports_[10].enabled || (ports_[10].base == ports_[14].base);
+    // Producer/consumer: R10 (SUC z reader) base must match the W0 (z writer) base of this or the
+    // previous invocation, i.e. the consumer reads a buffer the producer wrote (main-tiled runs the
+    // SUC one dInner tile behind the osCore).
+    bool pc_ok = !ports_[10].enabled || (ports_[10].base == ports_[14].base) || (ports_[10].base == prev_w0_base_);
 
     layout_pass_ = r0_ok && w0_ok && rt_bad == 0 && discriminates && pc_ok;
     std::fprintf(stderr,

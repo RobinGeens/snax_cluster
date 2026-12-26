@@ -35,7 +35,7 @@ MULT_NL = {
     ("double-gemm-conflict-free", "P2 out proj D", "Simba-L CS"): (8, 3),
     ("fft-3way-tiled", "fft C", "Simba-L CS"): (2016, 1),
     ("fft-tiled", "fft D", "Simba-L CS"): (8, 6),
-    ("einfft-tiled", "einfft A", "Simba-L IN"): (83.6, 3),
+    ("einfft-double-conflictfree", "einfft A", "Simba-L IN"): (83.6, 3),
     ("einfft-double-conflictfree", "einfft B", "Simba-L IN"): (85.3, 6),
     ("einfft-double-conflictfree", "einfft C", "Simba-L IN"): (42.7, 18),
     ("einfft-double-conflictfree", "einfft D", "Simba-L IN"): (10.5, 3),

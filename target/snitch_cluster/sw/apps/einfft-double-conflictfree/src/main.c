@@ -3,11 +3,8 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// bank-conflict-free einfft-tiled-is-osgemm. Every buffer the two parallel
-// GEMM cores touch uses the bank-partitioned skip-128 layout: the OS-core lives in TCDM banks 0-15 and the IS-core
-// in banks 16-31
-//
-// See docs/dataflow/20_double_gemm_conflict_free.md and and docs/dataflow/06_einfft_mlp.md.
+// EinFFT MLP with the four matmuls of a branch in one bank-conflict-free IS_OSGEMM launch.
+// See docs/dataflow/06_einfft_mlp.md and docs/dataflow/20_double_gemm_conflict_free.md.
 
 #include "data.h"
 #include "snax-simbacore-lib.h"
@@ -19,17 +16,11 @@
 #define SKIP_BYTES(len) (2u * (uint32_t)(len))
 
 #define NB_BRANCHES M3_nBranches
-#define NB_ITERS (2 * NB_BRANCHES)  // 2 layers x nBranches, layer-major
+#define NB_ITERS (nb_chunks * 2 * NB_BRANCHES)  // chunks x 2 layers x nBranches, layer-major
 #define NB_STAGES 3
 
-// Allocate a [2] ping-pong pair of skip-128 buffers off the running pointer `p`.
-#define ALLOC_SKIP2(arr, len) \
-    do {                      \
-        arr[0] = p;           \
-        p += SKIP_BYTES(len); \
-        arr[1] = p;           \
-        p += SKIP_BYTES(len); \
-    } while (0)
+// Physical footprint of the weights of one matmul (M3_w_block B pieces on 256 B centres).
+#define W_BYTES ((2u * SB / M3_w_block) * M3_length_w_branch)
 // Allocate a [2] ping-pong pair of contiguous buffers off the running pointer `s`.
 #define ALLOC_C2(arr, len)            \
     do {                              \
@@ -43,25 +34,34 @@
 static inline void dma_scatter_128(void* dst_skip, const void* src_contig, uint32_t len) {
     snrt_dma_start_2d(dst_skip, src_contig, SB, 2 * SB, SB, len / SB);
 }
+static inline void dma_scatter_w(void* dst_skip, const void* src_contig) {
+    snrt_dma_start_2d(dst_skip, src_contig, M3_w_block, 2 * SB, M3_w_block, M3_length_w_branch / M3_w_block);
+}
 
-// One combined OS+IS GEMM launch. Both cores compute their own matmul in
-// parallel; bases are rebound by the caller between launches.
-static inline void run_iosgemm(void) {
-    write_csr(MODE, M3_IS_OSGEMM_NO_REQUANT);
-    start_simbacore_and_streamers(0, 0, M3_R11_en, 0);
+// Streamer programs latch at START and are written while the previous launch runs;
+// the SimbaCore mode/shape CSRs are read live, so they are written right before START.
+
+// SimbaCore starts first: it must hold the new mode before the readers deliver their first beat.
+// Combined OS+IS GEMM launch (R11 is a delayed streamer and needs its own start pulse).
+static inline void gemm_start(void) {
+    _set_simbacore_start();
+    _set_streamer_start();
+    write_csr(DELAYED_START_READER_11, 1);
     write_csr(STREAMER_START_CSR, 0);
     write_csr(SIMBACORE_START, 0);
-    write_csr(DELAYED_START_READER_10, 0);
     write_csr(DELAYED_START_READER_11, 0);
-    while (read_csr(SIMBACORE_BUSY));
-    while (read_csr(STREAMER_BUSY_CSR));
 }
 
 static inline void simd_pulse(void) {
-    _set_streamer_start();
     _set_simbacore_start();
+    _set_streamer_start();
     write_csr(STREAMER_START_CSR, 0);
     write_csr(SIMBACORE_START, 0);
+}
+
+static inline void wait_busy(void) {
+    while (read_csr(SIMBACORE_BUSY));
+    while (read_csr(STREAMER_BUSY_CSR));
 }
 
 int main(void) {
@@ -90,50 +90,38 @@ int main(void) {
     uint16_t* b_re_l3[2]   = {M3_bias_1_real_mini, M3_bias_2_real_mini};
     uint16_t* b_im_l3[2]   = {M3_bias_1_imag_full, M3_bias_2_imag_full};
 
-    // ---- TCDM layout: two OVERLAPPED skip-128 arenas + a contiguous SIMD region ----
-    // OS half in banks 0-15 (base 256-aligned -> addr[7]=0); IS half in banks 16-31
-    // (same base + 128 -> addr[7]=1). Each skip buffer occupies 2x its logical size but
-    // uses only the half of every 256 B block its core owns; the other half is exactly
-    // what the other core uses. So the two heaps share the SAME base and overlap: OS fills
-    // the low 128 B of each block, IS the high 128 B. They can never share a bank, yet no
-    // half is wasted -> resident footprint is 2*max(OS, IS), not 2*OS + 2*IS.
-    // DMA'd buffers are double-buffered ([2]); the compute-only scratch (rr/ii/bf16) is
-    // single-buffered (compute is serialized).
+    // Two overlapped skip heaps (OS half in banks 0-15, IS half in banks 16-31) and a contiguous SIMD region.
+    // The streamers walk [x_re | x_im], [W_re | W_im] and [rr | ii] (OS) and [x_re_cv | x_im_cv],
+    // [W_im_is | W_re_is] (IS) as one buffer each, so the pairs are adjacent.
     uint32_t os_base = ((uint32_t)snrt_l1_next() + 255u) & ~255u;
     uint8_t* p       = (uint8_t*)os_base;
-    uint8_t* ptr_x_re[2];
-    ALLOC_SKIP2(ptr_x_re, M3_length_x_branch);  // OS A (flatA)
-    uint8_t* ptr_x_im[2];
-    ALLOC_SKIP2(ptr_x_im, M3_length_x_branch);
-    uint8_t* ptr_w_re[2];
-    ALLOC_SKIP2(ptr_w_re, M3_length_w_branch);  // OS weights
-    uint8_t* ptr_w_im[2];
-    ALLOC_SKIP2(ptr_w_im, M3_length_w_branch);
+    uint8_t *ptr_x[2], *ptr_w[2];
+    for (int k = 0; k < 2; k++) {
+        ptr_x[k] = p;
+        p += 2 * SKIP_BYTES(M3_length_x_branch);
+        ptr_w[k] = p;
+        p = (uint8_t*)(((uint32_t)p + 2 * W_BYTES + 255u) & ~255u);
+    }
     uint8_t* ptr_rr = p;
-    p += SKIP_BYTES(M3_length_d);  // OS scratch (single)
-    uint8_t* ptr_ii = p;
-    p += SKIP_BYTES(M3_length_d);
+    uint8_t* ptr_ii = p + SKIP_BYTES(M3_length_d);
+    p += 2 * SKIP_BYTES(M3_length_d);
     uint32_t os_end = (uint32_t)p;
 
-    uint32_t is_base = os_base + SB;  // SAME base + 128 -> addr[7]=1, overlaps the OS heap
-    p                = (uint8_t*)is_base;
-    uint8_t* ptr_x_re_cv[2];
-    ALLOC_SKIP2(ptr_x_re_cv, M3_length_x_branch);  // IS A (ConvFormat)
-    uint8_t* ptr_x_im_cv[2];
-    ALLOC_SKIP2(ptr_x_im_cv, M3_length_x_branch);
-    uint8_t* ptr_w_re_is[2];
-    ALLOC_SKIP2(ptr_w_re_is, M3_length_w_branch);  // IS weights
-    uint8_t* ptr_w_im_is[2];
-    ALLOC_SKIP2(ptr_w_im_is, M3_length_w_branch);
-    uint8_t* ptr_P[2];
-    ALLOC_SKIP2(ptr_P, M3_length_cd);  // IS psum (seeded w/ b_im)
+    p = (uint8_t*)(os_base + SB);
+    uint8_t *ptr_x_cv[2], *ptr_w_is[2], *ptr_P[2];
+    for (int k = 0; k < 2; k++) {
+        ptr_x_cv[k] = p;
+        p += 2 * SKIP_BYTES(M3_length_x_branch);
+        ptr_w_is[k] = p;
+        p = (uint8_t*)((((uint32_t)p + 2 * W_BYTES + 127u) & ~255u) + SB);
+        ptr_P[k] = p;
+        p += SKIP_BYTES(M3_length_cd);
+    }
     uint32_t is_end = (uint32_t)p;
 
-    // Contiguous SIMD-only region (single array runs the fuse -> no cross-core contention),
-    // placed past whichever overlapped heap reaches higher.
     uint8_t* s           = _ALIGN64((uint8_t*)(os_end > is_end ? os_end : is_end));
     uint16_t* ptr_bf16_a = (uint16_t*)s;
-    s                    = _ALIGN64(s + M3_length_bf16);  // real SIMD staging (single)
+    s                    = _ALIGN64(s + M3_length_bf16);
     uint16_t* ptr_b_re[2];
     ALLOC_C2(ptr_b_re, M3_length_bias_mini_branch);
     uint8_t* ptr_out_re[2];
@@ -143,6 +131,24 @@ int main(void) {
 
     uint32_t simbacore_cycles = 0, start_cycles = 0;
 
+    // GEMM program for buffer `buf`: OS [rr | ii] = [x_re @ W_re | x_im @ W_im],
+    // IS P = b_im + [x_re | x_im] @ [W_im ; W_re].
+#define CFG_GEMM(buf)                                                                                    \
+    do {                                                                                                 \
+        set_streamer_csr((uint32_t)ptr_x[buf], M3_R0_ss, M3_R0_tb, M3_R0_ts, M3_R0_en,            /* R0 */  \
+                         (uint32_t)ptr_w[buf], M3_R1_ss, M3_R1_tb, M3_R1_ts, M3_R1_en,            /* R1 */  \
+                         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,              /* R2..R5 */ \
+                         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,              /* R6..R9 */ \
+                         0, 0, 0, 0, 0,                                                           /* R10 */ \
+                         (uint32_t)ptr_x_cv[buf], M3_R11_ss, M3_R11_tb, M3_R11_ts, M3_R11_en,     /* R11 */ \
+                         (uint32_t)ptr_w_is[buf], M3_R12_ss, M3_R12_tb, M3_R12_ts, M3_R12_en,     /* R12 */ \
+                         (uint32_t)ptr_P[buf], M3_R13_ss, M3_R13_tb, M3_R13_ts, M3_R13_en,        /* R13: psum-in */ \
+                         (uint32_t)ptr_rr, M3_W0_ss, M3_W0_tb, M3_W0_ts, M3_W0_en,                /* W0 */ \
+                         0, 0, 0, 0, 0, 0, 0, 0, 0, 0,                                            /* W1..W2 */ \
+                         (uint32_t)ptr_P[buf], M3_W3_ss, M3_W3_tb, M3_W3_ts, M3_W3_en             /* W3: psum-out */ \
+        );                                                                                               \
+    } while (0)
+
     if (snrt_global_core_idx() == 0) {
         printf("\nStarting program: einfft-double-conflictfree (L=%u, dModel=%u, dPerB=%u, nBranches=%u)\n\n", seqLen,
                dModel, M3_dPerB, M3_nBranches);
@@ -150,6 +156,9 @@ int main(void) {
                (uint32_t)(L1_TCDM_PEAK_BYTES / 1024));
         init_cycle_counter();
         start_cycles = snrt_mcycle();
+        // OS K = IS N = dPerB, OS N = IS K = 2 * dPerB. The SIMD passes only read D_MODEL as n_acc.
+        set_simbacore_csr(M3_IS_OSGEMM_NO_REQUANT, seqLen, M3_dPerB, 2 * M3_dPerB, 1, M3_dPerB);
+        CFG_GEMM(0);
     }
 
     // Software-pipelined: iteration i in [0, NB_ITERS + NB_STAGES - 1).
@@ -159,100 +168,72 @@ int main(void) {
     for (uint32_t i = 0; i < NB_ITERS + NB_STAGES - 1; i++) {
         // ---- Stage 1: DMA inputs for iteration i (skip-128 scatter) + seed psum P ----
         if (i < NB_ITERS && snrt_is_dm_core()) {
-            int buf = i % 2, layer = i / NB_BRANCHES, b = i % NB_BRANCHES;
-            dma_scatter_128(ptr_x_re[buf], x_re_l3[layer] + b * M3_length_x_branch, M3_length_x_branch);
-            dma_scatter_128(ptr_x_im[buf], x_im_l3[layer] + b * M3_length_x_branch, M3_length_x_branch);
-            dma_scatter_128(ptr_x_re_cv[buf], x_re_cv_l3[layer] + b * M3_length_x_branch, M3_length_x_branch);
-            dma_scatter_128(ptr_x_im_cv[buf], x_im_cv_l3[layer] + b * M3_length_x_branch, M3_length_x_branch);
-            dma_scatter_128(ptr_w_re[buf], w_re_l3[layer] + b * M3_length_w_branch, M3_length_w_branch);
-            dma_scatter_128(ptr_w_im[buf], w_im_l3[layer] + b * M3_length_w_branch, M3_length_w_branch);
-            dma_scatter_128(ptr_w_re_is[buf], w_re_is_l3[layer] + b * M3_length_w_branch, M3_length_w_branch);
-            dma_scatter_128(ptr_w_im_is[buf], w_im_is_l3[layer] + b * M3_length_w_branch, M3_length_w_branch);
+            int buf = i % 2, layer = (i / NB_BRANCHES) % 2, b = i % NB_BRANCHES;
+            uint32_t xo = b * M3_length_x_branch, wo = b * M3_length_w_branch;
+            dma_scatter_128(ptr_x[buf], x_re_l3[layer] + xo, M3_length_x_branch);
+            dma_scatter_128(ptr_x[buf] + SKIP_BYTES(M3_length_x_branch), x_im_l3[layer] + xo, M3_length_x_branch);
+            dma_scatter_128(ptr_x_cv[buf], x_re_cv_l3[layer] + xo, M3_length_x_branch);
+            dma_scatter_128(ptr_x_cv[buf] + SKIP_BYTES(M3_length_x_branch), x_im_cv_l3[layer] + xo, M3_length_x_branch);
+            dma_scatter_w(ptr_w[buf], w_re_l3[layer] + wo);
+            dma_scatter_w(ptr_w[buf] + W_BYTES, w_im_l3[layer] + wo);
+            dma_scatter_w(ptr_w_is[buf], w_im_is_l3[layer] + wo);
+            dma_scatter_w(ptr_w_is[buf] + W_BYTES, w_re_is_l3[layer] + wo);
             // Real bias stays contiguous (read by the single-array SIMD fuse).
             snrt_dma_start_1d((uint8_t*)ptr_b_re[buf], (uint8_t*)(b_re_l3[layer]) + b * M3_length_bias_mini_branch,
                               M3_length_bias_mini_branch);
-            // Seed psum P = b_im (IS-core C-input, skip-128); calls A/B accumulate ri/ir on top.
+            // Seed psum P = b_im; the IS core accumulates ri + ir on top.
             dma_scatter_128(ptr_P[buf], (uint8_t*)(b_im_l3[layer]) + b * M3_length_bias_im_branch, M3_length_cd);
         }
 
         // ---- Stage 2: compute iteration i-1 (core 0) ----
         if (i >= 1 && i < NB_ITERS + 1 && snrt_global_core_idx() == 0) {
-            int buf = (i - 1) % 2, layer = (i - 1) / NB_BRANCHES;
+            int buf = (i - 1) % 2, layer = ((i - 1) / NB_BRANCHES) % 2;
             uint8_t* out_re         = ptr_out_re[buf];
             uint8_t* out_im         = ptr_out_im[buf];
             uint32_t add_bias_mode  = (layer == 0) ? M3_SIMD_ADD_BF16_RELU_REQUANT : M3_SIMD_ADD_BF16_REQUANT;
             uint32_t narrow_im_mode = (layer == 0) ? M3_SIMD_NOOP_BF16_REQUANT_RELU : M24_SIMD_NOOP_BF16_REQUANT;
 
-            // GEMM dims: OS K=dPerB, OS N = IS K = dPerB, IS N(dFinal)=dPerB.
-            set_simbacore_csr(M3_IS_OSGEMM_NO_REQUANT, seqLen, M3_dPerB, M3_dPerB, 1, M3_dPerB);
-
-            // Streamer setup for the combined GEMM (R0/R1/W0 OS, R11/R12/R13/W3 IS).
-            // The skip-128 walk is encoded in the data.h bounds/strides; only the bases move.
-            // Call A bases: OS rr = x_re @ W_re ; IS ri = x_re_cv @ W_im_is.
-            set_streamer_csr((uint32_t)ptr_x_re[buf], M3_R0_ss, M3_R0_tb, M3_R0_ts, M3_R0_en,         // R0
-                             (uint32_t)ptr_w_re[buf], M3_R1_ss, M3_R1_tb, M3_R1_ts, M3_R1_en,         // R1
-                             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,              // R2..R5
-                             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,              // R6..R9
-                             0, 0, 0, 0, 0,                                                           // R10
-                             (uint32_t)ptr_x_re_cv[buf], M3_R11_ss, M3_R11_tb, M3_R11_ts, M3_R11_en,  // R11
-                             (uint32_t)ptr_w_im_is[buf], M3_R12_ss, M3_R12_tb, M3_R12_ts, M3_R12_en,  // R12
-                             (uint32_t)ptr_P[buf], M3_R13_ss, M3_R13_tb, M3_R13_ts, M3_R13_en,  // R13: psum-in (b_im)
-                             (uint32_t)ptr_rr, M3_W0_ss, M3_W0_tb, M3_W0_ts, M3_W0_en,          // W0
-                             0, 0, 0, 0, 0, 0, 0, 0, 0, 0,                                      // W1..W2
-                             (uint32_t)ptr_P[buf], M3_W3_ss, M3_W3_tb, M3_W3_ts, M3_W3_en       // W3: psum-out
-            );
-            run_iosgemm();  // P = b_im + ri (= x_re @ W_im)
-            simbacore_cycles += read_simbacore_perf_counter();
-
-            // Call B bases: OS ii = x_im @ W_im ; IS ir = x_im_cv @ W_re_is, accumulating into P.
-            write_csr(BASE_PTR_READER_0_LOW, (uint32_t)ptr_x_im[buf]);
-            write_csr(BASE_PTR_READER_1_LOW, (uint32_t)ptr_w_im[buf]);
-            write_csr(BASE_PTR_WRITER_0_LOW, (uint32_t)ptr_ii);
-            write_csr(BASE_PTR_READER_11_LOW, (uint32_t)ptr_x_im_cv[buf]);
-            write_csr(BASE_PTR_READER_12_LOW, (uint32_t)ptr_w_re_is[buf]);
-            // R13/W3 stay on P (psum read-modify-write).
-            run_iosgemm();  // P = b_im + ri + ir
-            simbacore_cycles += read_simbacore_perf_counter();
-
+            write_csr(MODE, M3_IS_OSGEMM_NO_REQUANT);
+            gemm_start();
             // ============ REAL fuse (2 launches): out_re = ReLU?(widen(fp8(rr - ii)) + b_re) ============
-            // rr/ii live skip-128 in the OS half, so both pass1' readers walk skip-128.
-            // pass1': FP8 SUB + requant: rr - ii -> bf16_a
-            set_simbacore_csr(M3_SIMD_SUB_FP8_REQUANT, seqLen, M3_dPerB, M3_dPerB, 1, 1);
+            // pass1': FP8 SUB + requant: rr - ii -> bf16_a (rr/ii live skip-128 in the OS half).
             set_simd_streamer_csr((uint32_t)ptr_rr, M3_R7_widen_ss, M3_R7_widen_tb, M3_R7_widen_ts,
                                   (uint32_t)ptr_ii, M3_R13_fp8_skip_ss, M3_R13_fp8_skip_tb, M3_R13_fp8_skip_ts,
                                   (uint32_t)ptr_bf16_a, M3_W3_widen_ss, M3_W3_widen_tb, M3_W3_widen_ts);
-            simd_pulse();
-            while (read_csr(SIMBACORE_BUSY));
-            while (read_csr(STREAMER_BUSY_CSR));
+            wait_busy();
             simbacore_cycles += read_simbacore_perf_counter();
+
+            write_csr(MODE, M3_SIMD_SUB_FP8_REQUANT);
+            simd_pulse();
             // pass2': BF16 ADD bias + requant (+ ReLU in layer 1) -> out_re (FP8)
             set_simd_streamer_csr((uint32_t)ptr_bf16_a, M3_R7_bf16_ss, M3_R7_bf16_tb, M3_R7_bf16_ts,
                                   (uint32_t)ptr_b_re[buf], M3_R13_bias_ss, M3_R13_bias_tb, M3_R13_bias_ts,
                                   (uint32_t)out_re, M3_W3_fp8_ss, M3_W3_fp8_tb, M3_W3_fp8_ts);
-            write_csr(MODE, add_bias_mode);
-            simd_pulse();
-            while (read_csr(SIMBACORE_BUSY));
-            while (read_csr(STREAMER_BUSY_CSR));
+            wait_busy();
             simbacore_cycles += read_simbacore_perf_counter();
 
+            write_csr(MODE, add_bias_mode);
+            simd_pulse();
             // ============ IMAG fuse: out_im = ReLU?(P) narrowed to FP8 ============
-            // The add (ri+ir) and bias were folded into the IS-core psum P. Only the
-            // ReLU + BF16->FP8 narrow remains: one SIMD launch. P lives skip-128 in the
-            // IS half, so the reader walks skip-128 (R7_bf16_skip); out_im is contiguous.
-            set_simbacore_csr(M24_SIMD_NOOP_BF16_REQUANT, seqLen, M3_dPerB, M3_dPerB, 1, 1);
+            // The add (ri+ir) and bias were folded into the IS-core psum P, so only the
+            // ReLU + BF16->FP8 narrow remains. P lives skip-128 in the IS half (R7_bf16_skip);
+            // out_im is contiguous.
             set_simd_streamer_no_b((uint32_t)ptr_P[buf], M3_R7_bf16_skip_ss, M3_R7_bf16_skip_tb, M3_R7_bf16_skip_ts,
                                    (uint32_t)out_im, M3_W3_fp8_ss, M3_W3_fp8_tb, M3_W3_fp8_ts);
+            wait_busy();
+            simbacore_cycles += read_simbacore_perf_counter();
+
             write_csr(MODE, narrow_im_mode);
             simd_pulse();
-            while (read_csr(SIMBACORE_BUSY));
-            while (read_csr(STREAMER_BUSY_CSR));
+            if (i < NB_ITERS) CFG_GEMM(i % 2);  // next branch's GEMM program
+            wait_busy();
             simbacore_cycles += read_simbacore_perf_counter();
         }
 
         // ---- Stage 3: spill iteration i-2 outputs to L3 (contiguous) ----
         if (i >= NB_STAGES - 1 && snrt_is_dm_core()) {
             uint32_t it = i - (NB_STAGES - 1);
-            int buf = it % 2, layer = it / NB_BRANCHES, b = it % NB_BRANCHES;
+            int buf = it % 2, layer = (it / NB_BRANCHES) % 2, b = it % NB_BRANCHES;
             snrt_dma_start_1d(l3_out_re[layer] + b * M3_length_out_branch, ptr_out_re[buf], M3_length_out_branch);
             snrt_dma_start_1d(l3_out_im[layer] + b * M3_length_out_branch, ptr_out_im[buf], M3_length_out_branch);
         }
