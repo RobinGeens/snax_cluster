@@ -3,7 +3,7 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// SUC only, tiled over dInner.
+// SUC in isolation, dInner-tiled. See docs/dataflow/04_mamba_main.md "Phase and core isolation apps".
 #include "helper.c"
 #include "snax-simbacore-lib.h"
 
@@ -19,7 +19,7 @@ static inline void set_streamer_suc_tile(uint32_t ptr_dt_in, uint32_t ptr_dt_wei
         (uint32_t)ptr_dt_bias, M2_R4_ss, M2_R4_tb, M2_R4_ts, M2_R4_en,      // switchCore bias
         (uint32_t)ptr_dt_weight_2, M2_R5_ss, M2_R5_tb, M2_R5_ts, M2_R5_en,  // switchCore weight 2
         (uint32_t)ptr_A, M2_R6_ss, M2_R6_tb, M2_R6_ts, M2_R6_en,            // SUC A
-        (uint32_t)ptr_BC, M2_R7_ss, M2_R7_tb, M2_R7_ts, M2_R7_en,           // SUC BC (correct stride)
+        (uint32_t)ptr_BC, M2_R7_ss, M2_R7_tb, M2_R7_ts, M2_R7_en,           // SUC BC
         (uint32_t)ptr_D, M2_R8_ss, M2_R8_tb, M2_R8_ts, M2_R8_en,            // SUC D
         (uint32_t)ptr_x, M2_R9_ss, M2_R9_tb, M2_R9_ts, M2_R9_en,            // SUC x
         (uint32_t)ptr_z, M2_R10_ss, M2_R10_tb, M2_R10_ts, M2_R10_en,        // SUC z (= osCore out, preloaded)
@@ -37,7 +37,7 @@ static inline void set_streamer_suc_tile(uint32_t ptr_dt_in, uint32_t ptr_dt_wei
 int test_suc_tiled() {
     int err = 0;
 
-    // L3 staging for y (reserve 16 KiB first to skip putc_buffer).
+    // L3 buffer for y, behind the reserved putc_buffer region
     static uint8_t* ptr_y_l3 = NULL;
     if (snrt_global_core_idx() == 0) {
         (void)snrt_l3alloc(16 * 1024);
@@ -49,13 +49,13 @@ int test_suc_tiled() {
 
 #define _ALIGN64(p) ((uint8_t*)(((uintptr_t)(p) + 63u) & ~(uintptr_t)63u))
 
-    // FULL switchCore input dt+BC (loaded once from golden).
+    // Full dt+BC
     uint8_t* ptr_dt_in = (uint8_t*)tcdm_base_ptr;
     uint8_t* ptr_BC    = ptr_dt_in + M2_dt_to_BC_offset;
 
     uint8_t* pingpong_base_ptr = _ALIGN64(ptr_dt_in + M2_length_dt_BC);
 
-    // ---- Per-dInner-tile ping-pong slots.
+    // ---- Ping-pong slots
     uint8_t* ptr_dt_weight_1[2] = {
         pingpong_base_ptr,
         _ALIGN64(pingpong_base_ptr + M2_length_dt_weight_1_tile),
@@ -107,7 +107,7 @@ int test_suc_tiled() {
         set_simbacore_csr(M27_SUC_ONLY, seqLen, dModel, M2_dInner_tile, dtRank, dModel);
     }
 
-    // Preload FULL dt+BC from golden.
+    // Load the full dt+BC from the reference
     if (snrt_is_dm_core()) {
         snrt_dma_start_1d(ptr_dt_in, M2_dt_BC, M2_length_dt_BC);
         snrt_dma_wait_all();
@@ -117,7 +117,7 @@ int test_suc_tiled() {
     for (uint32_t i = 0; i < nb_tiles + 2; i++) {
         int buf = i % 2;
 
-        // Stage I: load this tile's switchCore/SU-core inputs (incl. preloaded z) from golden.
+        // Stage I: load the next tile, z included
         if (i < nb_tiles && snrt_is_dm_core()) {
             snrt_dma_start_1d(ptr_dt_weight_1[buf], M2_dt_weight_1 + i * M2_length_dt_weight_1_tile,
                               M2_length_dt_weight_1_tile);
@@ -130,11 +130,11 @@ int test_suc_tiled() {
             snrt_dma_start_1d(ptr_z_tile[buf], M2_oscore_expected + i * M2_length_z_tile, M2_length_z_tile);
         }
 
-        // Stage II: compute tile
+        // Stage II: compute the tile
         if (i >= 1 && i <= nb_tiles && snrt_global_core_idx() == 0) {
             uint32_t tile = i - 1;
 
-            // z is fully preloaded (no osCore producer), so no safe-to-start delay is needed.
+            // z is complete, so R10 needs no delayed start
             start_simbacore_and_streamers(M2_R10_en, 0, 0, 0);
             write_csr(STREAMER_START_CSR, 0);
             write_csr(SIMBACORE_START, 0);
@@ -158,7 +158,7 @@ int test_suc_tiled() {
             simbacore_cycles_suc += read_simbacore_perf_counter();
         }
 
-        // Stage III: spill this tile's y to L3.
+        // Stage III: spill y
         if (i >= 2 && snrt_is_dm_core()) {
             uint32_t spill_tile = i - 2;
             int sbuf            = spill_tile % 2;

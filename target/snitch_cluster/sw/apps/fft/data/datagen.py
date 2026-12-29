@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-# Copyright 2025 dInnerUnroll Leuven.
+# Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
@@ -65,8 +65,7 @@ class DataGenerator(DataGeneratorBase):
         assert L1_padded // dInnerUnroll == L1 // seqLenUnroll
         assert (2 * suc_serial_width_BC) // 8 == 4 * BANK_BYTES, "SIMD input width must be 4 banks "
 
-        # For input B, we transfer more bits in less cycles due to downsizer
-        # ! In ISGEMM_SQ, the array only takes seqLenUnroll < dInnerUnroll elements
+        # A beat of input B holds several array inputs, which have seqLenUnroll elements in square mode
         b_in_width = self.kwargs["gemm_weight_width"]
         b_array_width = seqLenUnroll * FP8
         b_downsize_factor = b_in_width / b_array_width  # >= 1
@@ -80,8 +79,7 @@ class DataGenerator(DataGeneratorBase):
         cd_array_width = seqLenUnroll * BF16
         assert cd_array_width == b_in_width, "Memory layout mismatch"
 
-        # First inject zeros, then (K-1) times the full output matrix
-        # The initial values (C) can be at the same addresses as the output matrix
+        # Every K-step walks the whole output matrix
         psum_bounds_and_strides_1 = (
             [
                 M_1 * N_1,  # one output matrix
@@ -107,13 +105,13 @@ class DataGenerator(DataGeneratorBase):
             #
             # Step 1: partition 1
             #
-            "R11_1": (  # iscore A: DFT weight, with padding. Stored in convFormat
+            "R11_1": (  # iscore A: padded DFT weight, stored in convFormat
                 [2 * L1 * L1_padded * FP8 // iscore_serial_width],
                 [iscore_serial_width // 8],
             ),
-            "R12_1": (  # iscore B: input sequence (coming from previous phase)
+            "R12_1": (  # iscore B: unpadded input sequence
                 [downsized_N_1, M_1, K_1],
-                [  # This is unpadded, with tilesize seqLenUnroll. Hardware takes care of the padding.
+                [
                     b_in_width // 8,
                     0,
                     downsized_N_1 * b_in_width // 8,
@@ -124,21 +122,21 @@ class DataGenerator(DataGeneratorBase):
             #
             # Step 2: Hadamard
             #
-            "R7_2": (  # SIMD: input. must also un-stride the matrix
+            "R7_2": (  # SIMD A: partition 1 output, un-strided
                 [
                     2 * L * FP8 // (2 * suc_serial_width_BC),  # Real and imag
                     dModel,
                 ],
                 [
                     BANK_BYTES,
-                    L * FP8 // 8,  # Start at next D index
-                ],  # We always take bank (i, i+L2, i+D, i+L2+D)
-                [  # We now have to spatial stride loops
-                    L1 * BANK_BYTES,  # Un-stride the matrix: take the next L1 elements
-                    L * dModel * FP8 // 8,  # Take the imag part, one tensor further
+                    L * FP8 // 8,  # next d
+                ],
+                [
+                    L1 * BANK_BYTES,  # next L1 elements
+                    L * dModel * FP8 // 8,  # imag half
                 ],
             ),
-            "R13_2": (  # Twiddles. Real and imag are interleaved
+            "R13_2": (  # SIMD B: twiddles, real and imag interleaved
                 [
                     2 * L * FP8 // (2 * suc_serial_width_BC),
                     dModel,
@@ -148,12 +146,12 @@ class DataGenerator(DataGeneratorBase):
                     0,
                 ],
             ),
-            "W3_2": (  # SIMD output: everything in-order. Re/im will be interleaved every 16 elements
+            "W3_2": (  # SIMD output in order: real and imag alternate every 16 elements
                 [2 * L * dModel * FP8 // (2 * suc_serial_width_BC)],
                 [4 * BANK_BYTES],
             ),
             #
-            # Step 2B: retransform the CMUL output: packed real/imag (interleaved every 16 elements) -> separate real/imag
+            # Step 2B: split the interleaved CMul output into a real and an imag half
             #
             "R7_2B": (
                 [
@@ -161,28 +159,28 @@ class DataGenerator(DataGeneratorBase):
                     2,  # First reals, then imags
                 ],
                 [
-                    8 * BANK_BYTES,  # Skip 2 interleaved groups (ss[1] already reaches into next group)
-                    2 * BANK_BYTES,  # First imag starts at bank 2
+                    8 * BANK_BYTES,  # 2 interleaved groups, as ss[1] reaches into the next one
+                    2 * BANK_BYTES,  # imag starts at bank 2
                 ],
                 [
                     BANK_BYTES,
-                    4 * BANK_BYTES,  # Skips one interleaved group (16R + 16I = 32B)
+                    4 * BANK_BYTES,  # one interleaved group (16 real + 16 imag)
                 ],
             ),
-            "W3_2B": (  # The goal is that we write everything in-order
+            "W3_2B": (  # in order
                 [2 * L * dModel * FP8 // (2 * suc_serial_width_BC)],
                 [4 * BANK_BYTES],
             ),
             #
             # Step 3: partition 2
             #
-            "R11_3": (  # iscore A: DFT weight, with padding. Stored in convFormat
+            "R11_3": (  # iscore A: padded DFT weight, stored in convFormat
                 [2 * L2 * 2 * L2_padded * FP8 // iscore_serial_width],
                 [iscore_serial_width // 8],
             ),
-            "R12_3": (  # iscore B: input sequence (coming from previous phase)
+            "R12_3": (  # iscore B: unpadded reordered hadamard output
                 [downsized_N_2, M_2, K_2],
-                [  # This is unpadded, with tilesize seqLenUnroll. Hardware takes care of the padding.
+                [
                     b_in_width // 8,
                     0,
                     downsized_N_2 * b_in_width // 8,

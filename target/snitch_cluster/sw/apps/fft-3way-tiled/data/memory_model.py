@@ -3,8 +3,8 @@
 # Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
-# Standalone L1 TCDM memory model and layout for the `fft-3way-tiled` app (offsets are shared with
-# datagen). Design: docs/dataflow/05_fft.md "fft-3way-tiled".
+# Standalone L1 TCDM memory model for the `fft-3way-tiled` app. The datagen uses the same offsets.
+# See docs/dataflow/05_fft.md "fft-3way-tiled".
 
 import os
 import sys
@@ -23,14 +23,14 @@ from memory_model_base import (  # type: ignore[import]
 
 
 def _padded(x: int) -> int:
-    # Lx_padded = Lx*dInnerUnroll/seqLenUnroll (per-16-tile pad), uniform for L1/L2/L3.
+    # Every group of seqLenUnroll is padded to dInnerUnroll
     assert (x * D_INNER_UNROLL) % SEQ_LEN_UNROLL == 0, f"L axis {x} must be even"
     return x * D_INNER_UNROLL // SEQ_LEN_UNROLL
 
 
 DELTA = 32  # bank offset between the re and im quarters of a gemm1/gemm2 output
 H_GAP = 96  # gap between the re and im regions of the full H2
-STALE_BEATS = 5  # zero beats a truncated requantising launch leaves in W3 (FIFO 4 + output skid 1)
+STALE_BEATS = 5  # zero beats left in W3 by a truncated requantising launch
 PAD = 192  # dead bytes below a buffer whose writer absorbs the stale beats
 STACK_RESERVE = 12 * 1024  # core stacks + TLS at the top of the TCDM
 
@@ -76,7 +76,7 @@ def plan(params: dict) -> dict:
     }
     p["p3_out"] = p["slot_size"] // 2
     p["weights"] = align64(p["weight1"]) + align64(p["weight2"]) + align64(p["weight3"])
-    # With one l3-tile nothing is prefetched into `in` before gemm2 ends, so H2c overlays it.
+    # H2c overlays `in` when there is one l3-tile
     h2c_on_in = nb_l3 == 1
     in_region = max(p["in_tile"], p["hsize_tile"]) if h2c_on_in else p["in_tile"]
 
@@ -98,20 +98,17 @@ def plan(params: dict) -> dict:
             o["off_h2c"] = out_end + PAD
             scratch_end = p3_out_min = o["off_h2c"] + align64(p["hsize_tile"])
         if hidden:
-            # The partition-3 output stays clear of everything written before barrier A of the
-            # next slice (its scatter runs there); the psum in front of it overlays the dead
-            # P/H2c scratch but not in/tw (gathered behind partition 3).
+            # Hidden: the psum overlays P/H2c, and the output stays clear of what the next slice writes first
             o["off_p3_out"] = max(o["off_p"] + (K_3t - 1) * p["slot_size"], p3_out_min)
             o["off_p3"] = o["off_p3_out"] - (K_3t - 1) * p["slot_size"]
             o["peak"] = o["off_p3_out"] + (p["slot_size"] if K_3t == 1 else p["p3_out"])
         else:
-            # Compact: the psum overlays all the scratch and the zero-padded output lands in place.
+            # Compact: the psum overlays all the scratch and the padded output lands in place
             o["off_p3"] = o["off_p3_out"] = o["off_in"]
             o["peak"] = max(scratch_end, o["off_in"] + p["slot_size"])
         return o
 
-    # The zero buffer feeds every accumulation's first psum read: sized for the full partition-3
-    # psum when that fits, else for the per-tile gemm psums only. Hidden layout first.
+    # The first option that fits: hidden before compact, then the larger zero buffer before the smaller one
     budget = TCDM_BYTES - STACK_RESERVE
     big, small = max(p["slot_size"], align64(p["psum_tile"])), align64(p["psum_tile"])
     options = [layout(big, True), layout(small, True), layout(big, False), layout(small, False)]

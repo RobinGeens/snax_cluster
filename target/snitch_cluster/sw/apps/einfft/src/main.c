@@ -3,20 +3,7 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// Un-tiled 2-layer EinFFT MLP (see
-// docs/dataflow/06_einfft_mlp.md). Every per-side intermediate is
-// kept in the OS-core's native ConvFormat byte order — the chisel reference
-// emits `output_*_*` in the same layout, and the bias is pre-expanded by
-// datagen.py to match — so there is no byte permutation on the C side.
-//
-// Per branch, per layer:
-//   4 OSGEMMs (rr / ir / ii / ri, in ConvFormat)
-//   per side (2 fused SIMD launches, see docs 6.7):
-//     FP8 binop + requant (SUB real / ADD imag): pos (±) neg → bf16_a
-//     bf16 ADD bias + requant (layer 1 also ReLU): bf16_a + bias → FP8 output
-//
-// All SIMD streamer strides come from datagen.py (M3_R*, M3_W*); only the
-// base pointers change between launches.
+// Un-tiled 2-layer EinFFT MLP on the OS-core and the SIMD core. See docs/dataflow/06_einfft_mlp.md.
 
 #include "data.h"
 #include "snax-simbacore-lib.h"
@@ -39,7 +26,7 @@ int main(void) {
     uint16_t* ptr_b2_re_bc = (uint16_t*)(tcdm_base_ptr + M3_addr_bias_2_real_bcast);
     uint16_t* ptr_b2_im_bc = (uint16_t*)(tcdm_base_ptr + M3_addr_bias_2_imag_bcast);
 
-    // Per-branch scratch / staging — placed right after the FULL inputs.
+    // Buffers of one branch, behind the inputs and outputs
     uint8_t* ptr_W_re    = (uint8_t*)(tcdm_base_ptr + M3_addr_output_2_imag + M3_length_output_2_imag);
     uint8_t* ptr_W_im    = ptr_W_re + M3_length_w_branch;
     uint8_t* ptr_rr      = ptr_W_im + M3_length_w_branch;
@@ -73,11 +60,7 @@ int main(void) {
         start_cycles = snrt_mcycle();
     }
 
-    // ==================================================================
-    // Two-layer loop. Each layer is structurally identical; only the
-    // input pointers, weight tensors, bias broadcasts and the layer-1
-    // ReLU mode differ.
-    // ==================================================================
+    // The layers differ in their inputs, weights and biases, and layer 1 has a ReLU
     for (int layer = 0; layer < 2; layer++) {
         uint8_t* layer_x_re     = (layer == 0) ? ptr_x_re : ptr_x2_re;
         uint8_t* layer_x_im     = (layer == 0) ? ptr_x_im : ptr_x2_im;

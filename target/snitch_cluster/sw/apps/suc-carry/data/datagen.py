@@ -17,8 +17,7 @@ sys.path.append(os.path.join(_HERE, "../../main/data"))
 from datagen_base import BANK_BYTES, BF16, FP8, NUM_LOOPS, DataGeneratorBase  # type: ignore[import]
 from datagen_cli import main as datagen_cli_main  # type: ignore[import]
 
-# Reuse main-tiled's DataGenerator (Phase1/2 data + default M2_* streamer bounds); loaded by path to avoid
-# the name clash with this module.
+# Load main-tiled's generator by path, because this module has the same name
 _spec = importlib.util.spec_from_file_location(
     "_main_tiled_datagen", os.path.abspath(os.path.join(_HERE, "../../main-tiled/data/datagen.py"))
 )
@@ -29,6 +28,8 @@ _spec.loader.exec_module(_main_tiled_datagen)
 
 class DataGenerator(_main_tiled_datagen.DataGenerator):
     APP_NAME = "suc-carry"
+    CHANNEL_SLICES = False  # whether main.c loops over nb_tiles dInner slices
+    BC_ROW_BYTES = 256  # bytes of every 256 B TCDM row that a BC slot occupies
 
     def __init__(self, **kwargs):
         DataGeneratorBase.__init__(self, self.APP_NAME, **kwargs)
@@ -47,16 +48,14 @@ class DataGenerator(_main_tiled_datagen.DataGenerator):
 
     def read_and_format_vector(self, mode_id, type, tensor_name):
         if self.bc_swizzle and mode_id == 2 and tensor_name == "dt_BC":
-            # R7 reads the BC slots through the AGU swizzle. main.c aligns both BC slots to
-            # 2 KiB, so a BC window's permutation depends only on its position within the
-            # slot: pre-swizzle the BC part of every window in the L3 image. dt stays
-            # logical (R2 reads its own identity-mapped slot).
+            # Swizzle the BC part of every window for a slot on a 2 KiB boundary, dt stays as it is
             su = self.seqLenUnroll
             dt_win = su * self.dtRank * FP8 // 8
             bc_win = su * (2 * self.dState) * FP8 // 8
             comb_win = dt_win + bc_win
             win_per_l_tile = (self.seqLen // self.kwargs["nb_l_tiles"]) // su
-            assert bc_win % 256 == 0, f"BC window {bc_win} must be a whole number of 256 B rows"
+            row = self.BC_ROW_BYTES
+            assert bc_win % row == 0, f"BC window {bc_win} must be a whole number of {row} B rows"
             data = self._read_data_int(f"M{mode_id}_{tensor_name}.bin")
             raw = bytearray(v & 0xFF for v in data)
             assert len(raw) % comb_win == 0
@@ -64,11 +63,11 @@ class DataGenerator(_main_tiled_datagen.DataGenerator):
                 src = raw[g * comb_win + dt_win : g * comb_win + dt_win + bc_win]
                 slot_off = (g % win_per_l_tile) * bc_win
                 out = bytearray(bc_win)
-                for r in range(bc_win // 256):
-                    key = ((slot_off + r * 256) >> 8) & 7
-                    for c in range(8):
-                        out[r * 256 + (c ^ key) * 32 : r * 256 + (c ^ key) * 32 + 32] = src[
-                            r * 256 + c * 32 : r * 256 + c * 32 + 32
+                for r in range(bc_win // row):
+                    key = (slot_off // row + r) % (row // 32)
+                    for c in range(row // 32):
+                        out[r * row + (c ^ key) * 32 : r * row + (c ^ key) * 32 + 32] = src[
+                            r * row + c * 32 : r * row + c * 32 + 32
                         ]
                 raw[g * comb_win + dt_win : g * comb_win + dt_win + bc_win] = out
             self.format_vector(type, f"M{mode_id}_{tensor_name}", list(raw))
@@ -80,9 +79,9 @@ class DataGenerator(_main_tiled_datagen.DataGenerator):
         return (raw // self.bc_matrix_bytes) * self.bc_matrix_stride
 
     def _emit_suc_carry(self):
-        assert self.nb_tiles == 1, "runs full dInner per invocation (nb_tiles must be 1)"
+        assert self.nb_tiles == 1 or self.CHANNEL_SLICES, "runs full dInner per invocation (nb_tiles must be 1)"
         su = self.seqLenUnroll
-        dI = self.dInner
+        dI = self.dInner_tile
         nb_l_tiles = self.kwargs["nb_l_tiles"]
         L_tile = self.seqLen // nb_l_tiles
         assert self.seqLen % nb_l_tiles == 0 and L_tile % su == 0
@@ -98,7 +97,7 @@ class DataGenerator(_main_tiled_datagen.DataGenerator):
 
         emit = self.lines_params.append
 
-        # ---- compact per-tile geometry (main.c drives the per-tile DMA with these) ----
+        # ---- geometry of the per-tile DMA transfers ----
         for name, val in [
             ("L_tile", L_tile),
             ("NB_L_TILES", nb_l_tiles),
@@ -120,19 +119,17 @@ class DataGenerator(_main_tiled_datagen.DataGenerator):
         ]:
             emit(f"uint32_t M2_{name} = {val};")
 
-        # ---- non-ring per-tile temporal bounds (strides/spatial reuse the default M2_*_ts / M2_*_ss) ----
-        # dt (R2): one L-tile of the resident unpacked-dt buffer; re-read across dInner groups (stride 0).
+        # ---- per-tile temporal bounds and strides ----
+        # dt (R2): one L-tile, re-read for every channel group
         r2 = [self.dtRank * FP8 // self.switchcore_width, su, win_per_l_tile, dI // self.convUnroll]
         r2_ts = [self._pad_win((self.switchcore_width // 8) * su), BANK_BYTES, dt_win, 0]
-        # BC (R7): resident L-tile, re-read `broadcast` times (stride 0).
+        # BC (R7): one L-tile, re-read for every channel group
         r7 = [(2 * self.dState * FP8) // (2 * self.suc_serial_width_BC), su, win_per_l_tile, broadcast]
         r7_ts = [self._pad_win((2 * self.suc_serial_width_BC // 8) * su), BANK_BYTES, bc_win, 0]
-        # x/z/y (R9/R10/W2): buffer holds one L-tile in ConvFormat ([col-block][window][subtile]), gathered
-        # contiguously per col-block. The streamer transposes ConvFormat -> SUCFormat here (col-block-major,
-        # subtile-within-colblock, then windows), so the DMA stays one contiguous burst per col-block.
+        # x (R9), z (R10) and y (W2): a ConvFormat L-tile in SUCFormat order
         spc = self.dInnerUnroll // self.convUnroll  # subtiles per col-block
         n_cb = broadcast // spc                      # col-blocks
-        window_bytes = spc * subtile_bytes           # = su * dInnerUnroll * FP8 // 8
+        window_bytes = spc * subtile_bytes
         xzy = [subtile_bytes // BANK_BYTES, win_per_l_tile, spc, n_cb]
         xzy_ts = [BANK_BYTES, window_bytes, subtile_bytes, win_per_l_tile * window_bytes]
         for name, tb, ts in [("R2", r2, r2_ts), ("R7", r7, r7_ts),
@@ -142,7 +139,7 @@ class DataGenerator(_main_tiled_datagen.DataGenerator):
             emit(f"int32_t M2_{name}_tb_sync[] = {{{', '.join(map(str, tb))}}};")
             emit(f"int32_t M2_{name}_ts_sync[] = {{{', '.join(map(str, ts))}}};")
 
-        # ---- state carry through isCore ports (R13 in / W3 out): linear over dInner state vectors ----
+        # ---- SUC state (R13 in, W3 out): linear over the state vectors of all channels ----
         state_beat_bytes = su * BF16 // 8
         state_beats = dI * self.dState * BF16 // (state_beat_bytes * 8)
         emit(f"uint32_t M2_length_state_buf = {dI * self.dState * BF16 // 8};")
@@ -150,8 +147,9 @@ class DataGenerator(_main_tiled_datagen.DataGenerator):
             emit(f"int32_t M2_{name}_state_tb[] = {{{state_beats}, 1, 1, 1}};")
             emit(f"int32_t M2_{name}_state_ts[] = {{{state_beat_bytes}, 0, 0, 0}};")
         emit(f"int32_t M2_R13_state_ss[] = {{{BANK_BYTES}}};")
-        # W3 has a [2, 2] spatial split: stride pair [s, 2s] = a linear 4-lane sweep
+        # W3 has a [2, 2] spatial unrolling, so four consecutive lanes take two strides
         emit(f"int32_t M2_W3_state_ss[] = {{{BANK_BYTES}, {2 * BANK_BYTES}}};")
+        self.lt_programs = {"R2": (r2, r2_ts), "R7": (r7, r7_ts), "state": ([state_beats], [state_beat_bytes])}
 
 
 if __name__ == "__main__":

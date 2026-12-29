@@ -3,7 +3,7 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// P2 only, tiled over dInner
+// Phase 2 in isolation, dInner-tiled. See docs/dataflow/04_mamba_main.md "Phase and core isolation apps".
 
 #include "helper.c"
 #include "snax-simbacore-lib.h"
@@ -11,7 +11,7 @@
 int test_phase2_tiled() {
     int err = 0;
 
-    // L3 staging for z and y (reserve 16 KiB first to skip putc_buffer).
+    // L3 buffers for z and y, behind the reserved putc_buffer region
     static uint8_t* ptr_z_l3 = NULL;
     static uint8_t* ptr_y_l3 = NULL;
     if (snrt_global_core_idx() == 0) {
@@ -25,7 +25,7 @@ int test_phase2_tiled() {
 
 #define _ALIGN64(p) ((uint8_t*)(((uintptr_t)(p) + 63u) & ~(uintptr_t)63u))
 
-    // FULL buffers (preloaded from golden): osCore input, dt+BC (switchCore input), IS-core psum.
+    // Full buffers: osCore in, dt+BC, isCore psum
     uint8_t* ptr_oscore_in      = (uint8_t*)tcdm_base_ptr;
     uint8_t* ptr_dt_in          = _ALIGN64(ptr_oscore_in + M2_length_oscore_in);
     uint8_t* ptr_BC             = ptr_dt_in + M2_dt_to_BC_offset;
@@ -33,7 +33,7 @@ int test_phase2_tiled() {
 
     uint8_t* pingpong_base_ptr = _ALIGN64((uint8_t*)ptr_iscore_out_P2 + M2_length_iscore_out);
 
-    // ---- Phase 2 ping-pong slots.
+    // ---- Phase 2 ping-pong slots
     uint8_t* ptr_oscore_weight_P2[2] = {
         pingpong_base_ptr,
         _ALIGN64(pingpong_base_ptr + M2_length_oscore_weight_tile),
@@ -95,7 +95,7 @@ int test_phase2_tiled() {
         set_simbacore_csr(M29_PHASE2_NO_REQUANT, seqLen, dModel, M2_dInner_tile, dtRank, dModel);
     }
 
-    // Preload non-tiled inputs from golden: osCore in, dt+BC, IS-core bias into the psum buffer.
+    // Load the full inputs from the reference, the bias into the psum buffer
     if (snrt_is_dm_core()) {
         snrt_dma_start_1d(ptr_oscore_in, M2_oscore_in, M2_length_oscore_in);
         snrt_dma_start_1d(ptr_dt_in, M2_dt_BC, M2_length_dt_BC);
@@ -107,7 +107,7 @@ int test_phase2_tiled() {
     for (uint32_t i = 0; i < nb_tiles + 2; i++) {
         int buf = i % 2;
 
-        // Stage I: load next tile's weights (ping-pong) + x tile from golden.
+        // Stage I: load the next tile
         if (i < nb_tiles && snrt_is_dm_core()) {
             snrt_dma_start_1d(ptr_oscore_weight_P2[buf], M2_oscore_weight + i * M2_length_oscore_weight_tile,
                               M2_length_oscore_weight_tile);
@@ -123,7 +123,7 @@ int test_phase2_tiled() {
             snrt_dma_start_1d(ptr_x_tile[buf], M2_suc_x + i * M2_length_x_tile, M2_length_x_tile);
         }
 
-        // Stage II: compute tile
+        // Stage II: compute the tile
         if (i >= 1 && i <= nb_tiles && snrt_global_core_idx() == 0) {
             uint32_t tile      = i - 1;
             bool is_final_tile = (tile == nb_tiles - 1);
@@ -158,7 +158,7 @@ int test_phase2_tiled() {
             // printf("[%u cc] P2 tile %u/%d done\n", snrt_mcycle(), tile + 1, nb_tiles);
         }
 
-        // Stage III: spill this tile's z and y to L3.
+        // Stage III: spill z and y
         if (i >= 2 && snrt_is_dm_core()) {
             uint32_t spill_tile = i - 2;
             int sbuf            = spill_tile % 2;

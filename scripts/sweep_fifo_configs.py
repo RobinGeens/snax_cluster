@@ -225,10 +225,7 @@ def filter_summary_pareto(summary_path: str, pareto_summary_path: str):
     rows = read_and_sort_summary(summary_path)
     pareto_rows = []
     for row in rows:
-        # A row is on the Pareto front if no other row dominates it
-        # Row A dominates row B if:
-        # - A's delay <= B's delay AND A's cost <= B's cost
-        # - AND at least one is strictly less (not equal in both)
+        # On the Pareto front: no other row is at least as good in delay and cost, and better in one of them
         is_dominated = False
         for other in rows:
             if other == row:

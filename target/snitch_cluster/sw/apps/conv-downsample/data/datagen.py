@@ -5,10 +5,7 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 
-# conv-downsample runs a 3x3 stride-2 Conv2d as an im2col, K-tiled IS-GEMM. The device
-# kernel and streamer programming are identical to isgemm-tiled; only the golden data
-# differs (DataGeneratorConvDownsample.scala).
-# See docs/dataflow/21_conv_downsample.md.
+# 3x3 stride-2 Conv2d as an im2col GEMM on the program of isgemm-tiled. See docs/dataflow/21_conv_downsample.md.
 
 import os
 import sys
@@ -30,8 +27,7 @@ _spec.loader.exec_module(_isgemm_datagen)
 
 
 class DataGenerator(_isgemm_datagen.DataGenerator):
-    """Reuses isgemm-tiled's DataGenerator (identical streamer programming); overrides
-    APP_NAME so the conv-downsample golden data in generated/data/conv-downsample is used."""
+    """The generator of isgemm-tiled on the conv-downsample data."""
 
     APP_NAME = "conv-downsample"
 

@@ -16,6 +16,6 @@ run() {
   local res; res=$(grep -E "Test suc-async:" tmp-suc-async.log | sed 's/^# //')
   echo "$L/$NL/$NS  ::  ${res:-NO RESULT}" | tee -a $SUM
 }
-run 512 8 4   # fast confirm cleaned main.c still passes
+run 512 8 4   # quick check
 run 8192 128 4   # benchmark target (slow)
 echo "=== FINALVAL DONE ===" | tee -a $SUM

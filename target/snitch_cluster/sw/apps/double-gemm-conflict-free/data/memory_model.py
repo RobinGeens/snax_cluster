@@ -4,12 +4,7 @@
 # Not released under license. All rights reserved.
 #
 # Standalone L1 TCDM memory model for the `double-gemm-conflict-free` app.
-#
-# Same parallel OSGEMM + ISGEMM as is-osgemm-tiled, but bank-partitioned with the skip-128
-# layou. OSGEMM lives in banks 0-15 (low half of every block), ISGEMM in banks 16-31 (high half).
-# The two heaps lverlap the same address region -- OS fills the low halves, IS the high halves of the same blocks
-# Each buffer still costs 2x its logical size, but the total footprint is 2*max(OS, IS) instead of 2*OS + 2*IS.
-# See docs/dataflow/20_double_gemm_conflict_free.md
+# See docs/dataflow/20_double_gemm_conflict_free.md.
 
 import os
 import sys
@@ -42,7 +37,7 @@ def build_report(params: dict) -> MemoryReport:
         },
     )
 
-    # OSGEMM heap (low halves, banks 0-15). A_os full resident; B_os/D_os ping-ponged (x2).
+    # OSGEMM heap (low halves)
     len_a_os = SKIP * (L * dModel * FP8 // 8)  # reused by every dInner tile
     len_b_os_tile = SKIP * ((dModel * dInner * FP8 // 8) // nb)
     len_d_os_tile = SKIP * ((L * dInner * FP8 // 8) // nb)  # spilled to L3, ping-pong resident
@@ -54,7 +49,7 @@ def build_report(params: dict) -> MemoryReport:
     report.add_section("OSGEMM heap -> banks 0-15 (low half)", os_bufs)
     os_span = sum(s for _, s in os_bufs)
 
-    # ISGEMM heap (high halves, banks 16-31). CD_is full resident; A_is/B_is ping-ponged (x2).
+    # ISGEMM heap (high halves)
     len_cd_is = SKIP * (L * dModel * BF16 // 8)  # accumulator
     len_a_is_tile = SKIP * ((L * dInner * FP8 // 8) // nb)
     len_b_is_tile = SKIP * ((dInner * dModel * FP8 // 8) // nb)
@@ -66,7 +61,7 @@ def build_report(params: dict) -> MemoryReport:
     report.add_section("ISGEMM heap -> banks 16-31 (high half)", is_bufs)
     is_span = sum(s for _, s in is_bufs)
 
-    # The two heaps overlap the same region; peak is the larger side, not the sum.
+    # The heaps overlap, so the peak is the larger one
     report.add_peak("Resident (2*max(OS, IS) overlap)", max(os_span, is_span))
     return report
 

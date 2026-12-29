@@ -1,20 +1,6 @@
 # 9. Async tiling of a shared tensor
 
-> **All pages:**
-> [README](README.md) ·
-> [1. OS-core kernels](01_oscore_kernels.md) ·
-> [2. IS-core kernels](02_iscore_kernels.md) ·
-> [3. SIMD / RMSNorm kernels](03_simd_kernels.md) ·
-> [4. Mamba main](04_mamba_main.md) ·
-> [5. FFT family](05_fft.md) ·
-> [6. EinFFT MLP](06_einfft_mlp.md) ·
-> [7. VMamba SS2D](07_vmamba.md) ·
-> [8. Performance optimization](08_performance_optimization.md) ·
-> **9. Async tiling (this page)** ·
-> [12. SUC async](12_suc_async.md) ·
-> [14. RMSNorm tiled](14_rmsnorm_tiled.md) ·
-> [20. Bank-conflict-free double GEMM](20_double_gemm_conflict_free.md) ·
-> [21. Conv downsample (im2col GEMM)](21_conv_downsample.md)
+> [All dataflow pages](README.md)
 
 When a streamer's tensor is shared across many kernel calls (or across many
 K-steps inside one call), it can dominate the TCDM budget. Real tiling is often
@@ -24,8 +10,8 @@ to see the full tensor in a single kernel.
 **Async tiling** keeps the *logical* view of the full tensor but stores only a
 small **ring of `nb_slots` slots** of it in TCDM. The streamer wraps over the
 ring; the DM core moves slots to/from L3 in parallel with compute. The
-accelerator never sees a tiled tensor and is never restarted.
-
+accelerator never sees a tiled tensor and is never restarted. The footprint of
+the tensor no longer depends on `seqLen`.
 
 Because the accelerator cannot be stopped while this runs, the refill DMA must
 *always* complete before the streamer re-reads a slot. The dependency is
@@ -47,8 +33,10 @@ an individual start signal.
 
 ## Implementation concepts
 
-The input-side ring is implemented in `main-tiled-oscore` (the full P1 with
-`oscore_in` ring-tiled).
+The input-side ring is implemented in `main-tiled-oscore`:
+[`main-tiled`](04_mamba_main.md#main-tiled) with `oscore_in` in a ring in both
+phases, and without the skewed launches in Phase 2. The readers of `z` and `y`
+are released from inside the refill loop, when their gauge crosses its threshold.
 
 **1. Make the streamer wrap with no HW change.**
 Streamer AGUs only support non-negative strides, so a literal modular
@@ -63,7 +51,8 @@ When the streamer finishes reading a slot, the gauge has crossed a known
 threshold — snitch 0 polls it, hits a barrier, the DM core refills that slot with
 the next tile, and the streamer re-reads the slot later in the same kernel.
 Because the barrier only syncs the snitch cores, the accelerator never stalls;
-compute and DMA overlap.
+compute and DMA overlap. The refills need the DMA engine while the kernel runs, so the
+weights of the next dInner tile are loaded only after it.
 
 ## Refill schedule
 
@@ -80,23 +69,18 @@ The gauge measures the producer's *output*, which lags its *input read* by the
 accelerator's pipeline depth. So when refill `r` is authorized (output tile `r`
 done), the streamer's input read has already advanced past tile `r`. The refill
 must still finish before that slot's next read at visit `r + nb_slots`, so the
-real slack is `nb_slots` tile-reads *minus* that output-vs-input lag.
+real slack is `nb_slots` tile-reads *minus* that output-vs-input lag. If the
+refill is too late, the read pointer catches the in-flight DMA and the tail of
+the slot is read with old data (a **tear**).
 
-Because the per-tile DMA time is comparable to one tile of compute (not far
-smaller), **`nb_slots = 2` leaves almost no margin and tears** (the read pointer
-catches the in-flight refill for the tail of a slot). A few slots of lead
-(typically ≥ 3–4) are needed so the DMA reliably wins the race.
-
-The margin is best read as an *absolute time budget*, not a slot count: a slot is
-re-read after `nb_slots · (L_tile / Mu) · dModel` cycles of compute, and the
-refill (≈ fixed `~250 cc` L3→TCDM latency + the byte movement) must fit inside it.
-So `nb_slots`, `L_tile` and `dModel` trade off freely — at a large enough `dModel`,
-even `nb_slots = 2` has enough cycles to hide the latency (verified: a config that
-tore at `dModel = 192` passes unchanged at `dModel = 384`). `nb_slots` is just the
-cheapest knob when `dModel`/`L_tile` are fixed by the workload. There is no
-input-read gauge, so the refill still cannot be triggered *earlier* than the output
-gauge allows. This only holds while the DMA is faster than compute per byte;
-otherwise no slot count closes the gap.
+The margin is a time budget, not a slot count: an OS-core slot is re-read after
+`nb_slots · (L_tile / 16) · dModel` cycles of compute, and the L3→TCDM latency
+plus the byte movement must fit inside it. So `nb_slots`, `L_tile` and `dModel`
+trade off freely: two slots are enough for large tiles, small tiles need more.
+`nb_slots` is the cheapest knob when `dModel` and `L_tile` are fixed by the
+workload. There is no input-read gauge, so the refill cannot be triggered
+*earlier* than the output gauge allows. All this holds only while the DMA is
+faster than compute per byte; otherwise no slot count closes the gap.
 
 ## Critical sequencing requirement
 
@@ -112,27 +96,20 @@ blocking gauge-wait (e.g. a dependent reader's delayed start), sequence that wai
 
 ## Constraints
 
-- `nb_l` divisible by `nb_slots` (the wrap outer-loop count `nb_l / nb_slots`
-  must be an integer).
+- `nb_slots ≥ 2`, and `nb_l` divisible by `nb_slots` (the wrap outer-loop count
+  `nb_l / nb_slots` must be an integer). With `nb_slots = nb_l` the whole tensor
+  is resident and nothing is refilled.
 - The per-tile size must divide the producer's output-tile granularity, so
   `gauge_step` is an integer.
-- `nb_slots ≥ 3` in practice (see *Sizing the ring*); `nb_slots = nb_l`
-  degenerates to "whole tensor resident, no refill".
-
-## Scaling laws 
-
-Async tiling targets larger sequence lengths, not model sizes. At larger `L` for a
-given `dModel`, the SUC takes longer than the GEMM cores. This relaxes the bandwidth
-requirement further: the DMA refill is paced on the SUC throughput, not the GEMM
-throughput.
 
 ## Output-side ring (PSUM)
 
-The same mechanism applies to isCore. Instead of ringing a shared
-input, keep the full IS-core PSUM (`seqLen × dModel`) in L3 and slide the ring
-through TCDM, paced by the IS-core output-tile gauge `ISCORE_TILE_CNT` instead of
-`R10_DELAY_GAUGE`. Implemented in `main-tiled-iscore` (the full P1 with
-`iscore_out_P1` ring-tiled). Two differences from the input case:
+The same mechanism applies to the IS-core. Instead of ringing a shared
+input, keep the full IS-core psum in L3 and slide the ring
+through TCDM, paced by the IS-core output-beat gauge `ISCORE_TILE_CNT` instead of
+`R10_DELAY_GAUGE`. The taped-out chip does not have this gauge. Implemented in
+`main-tiled-iscore` (`main-tiled` with `iscore_out_P1` in a ring, again without skewed
+launches). Two differences from the input case:
 
 - **Two transfers per ring visit.** Because K (dInner) is the outer loop, every
   L-tile's running psum is revisited each K-step, so a visit must **spill** the
@@ -145,17 +122,16 @@ through TCDM, paced by the IS-core output-tile gauge `ISCORE_TILE_CNT` instead o
   all tiles each step, forcing the full psum resident. The SW loop over invocations
   *is* the K reduction.
 
-### The final tile rides the ring too, assume requant + transpose off-chip
+### Requant and transpose are assumed off-chip
 
-The `NO_REQUANT` accumulation tiles ride the ring cleanly: BF16 in, BF16 out, the W3 is a
-straight psum write, so the output gauge and the committed write stay in lockstep. A requant final tile
-does not fit this ring, for two independent reasons:
+Every Phase 1 launch of `main-tiled-iscore` runs without requant, and the last one leaves the
+complete BF16 psum in L3. Phase 2 reads the reference `iscore_out`, as if the requant and the
+transpose had run off-chip. A requantising last launch does not fit the ring, for two independent
+reasons:
 
-- **FP8-vs-BF16 rate mismatch.** The requant output is FP8 — half the BF16 psum the ring
-  slots are sized for — so the array/W3 fills the ring at a different rate than the BF16
-  output gauge (`ISCORE_TILE_CNT`) ticks. The gauge-paced spill, calibrated for the BF16
-  accumulation, mis-captures the tail L-tiles (dense check: the first ~6 of 8 L-tiles
-  clean, the last ~2 garbage).
-- **Transpose scatter.** A requant and transpose*final tile additionally runs the
-  stateful `BankTransposer` (an 8-bank scatter) which desyncs on the stride-0 rewind when
-  L-tiles are small. Disabling only the transpose still leaves the FP8/BF16 rate mismatch.
+- **Rate mismatch.** The FP8 output is
+  [packed](../../../chisel-ssm/docs/memory_layouts/02_gemm_layouts.md#25-requant-and-transpose-of-the-is-core-output)
+  and takes half the bytes of the BF16 psum the slots are sized for. The ring then fills at another
+  rate than `ISCORE_TILE_CNT` ticks, and the spills take the wrong bytes.
+- **Transpose.** The bank transposer keeps state from beat to beat and loses its place when the ring
+  rewinds after a small L-tile.

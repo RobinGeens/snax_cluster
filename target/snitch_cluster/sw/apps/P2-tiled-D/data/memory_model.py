@@ -3,17 +3,7 @@
 # Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
-# Standalone L1 TCDM memory model for P2-tiled-D
-#
-# FULL (always live):
-#   oscore_in, dt_BC (= iscore_out_P1, BC bank-padded), iscore_out_P2
-#
-# Phase 2 ping-pong (×2 each):
-#   oscore_weight_tile, dt_weight_1_tile, dt_weight_2_tile, dt_bias_tile,
-#   A_tile, D_tile, iscore_weight_tile, x_tile (from L3),
-#   z_tile (to L3), y_tile (to L3)
-#
-# Peak = align64(FULL) + P2 ping-pong
+# Standalone L1 TCDM memory model for the `P2-tiled-D` app. See docs/dataflow/04_mamba_main.md.
 
 import os
 import sys
@@ -55,9 +45,9 @@ def build_report(params: dict) -> MemoryReport:
         },
     )
 
-    # FULL buffers (preloaded from golden, live for the whole run)
+    # Full buffers
     len_oscore_in = L * dModel * FP8 // 8
-    len_dt_BC = bc_pad_iscore_out_bytes(params, L, xProjDim)  # = iscore_out_P1, BC bank pad §5.5
+    len_dt_BC = bc_pad_iscore_out_bytes(params, L, xProjDim)  # = iscore_out_P1
     len_iscore_out_P2 = L * dModel * BF16 // 8
 
     full_bufs = [

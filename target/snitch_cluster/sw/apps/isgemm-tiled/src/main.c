@@ -3,9 +3,7 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// K-tiled, accumulating, double-buffered ISGeMM. See docs/dataflow/02_iscore_kernels.md
-// §2.2 for dataflow, K-vs-N tiling rationale, pipeline pattern, and the
-// final-tile requant trick.
+// K-tiled, accumulating ISGEMM with double-buffered inputs. See docs/dataflow/02_iscore_kernels.md.
 
 #include "data.h"
 #include "snax-simbacore-lib.h"
@@ -30,7 +28,7 @@ int test_isgemm_tiled() {
     if (snrt_global_core_idx() == 0) init_cycle_counter();
     snrt_cluster_hw_barrier();
 
-    // Preload C (bias) into CD; CD is the FULL accumulator (R13/W3 same address every tile).
+    // Preload C (bias) into CD, the accumulator of all tiles
     if (snrt_is_dm_core()) {
         snrt_dma_start_1d((uint8_t*)ptr_cd, M4_C, M4_length_cd);
         snrt_dma_wait_all();

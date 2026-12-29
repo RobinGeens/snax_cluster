@@ -3,21 +3,17 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// Standalone folded-BatchNorm + ReLU: out = ReLU(x * scale + shift), with per-channel
-// scale/shift. This is the SegFormer ConvModule tail that follows the 1x1-conv (= OS-core
-// GEMM, the existing osgemm app). A single fused SIMD FmaHold+ReLU pass: the b-operand
-// stream carries one (scale, shift) pair per channel, held for the channel's L/lanes outputs.
+// Folded BatchNorm + ReLU in one SIMD pass: out = ReLU(x * scale + shift), with a scale and shift per channel.
+// See docs/dataflow/03_simd_kernels.md.
 
 #include <stdint.h>
 
 #include "../data/data.h"
 #include "snax-simbacore-lib.h"
 
-// start/wait pair: the SIMD passes never use the R10/R11 delayed streamers, so their delay-gauge
-// polling and clears are skipped (perf doc docs/dataflow/08_performance_optimization.md section 3).
-// START is a pulse -- the streamer latches its config at the rising edge.
+// Start/wait for a SIMD pass, which uses no delayed streamers (R10/R11)
 static inline void simd_start(uint32_t mode) {
-    write_csr(MODE, mode);  // MODE is read in real time, must be set before START (never preloaded)
+    write_csr(MODE, mode);
     _set_streamer_start();
     _set_simbacore_start();
     write_csr(STREAMER_START_CSR, 0);
@@ -45,9 +41,7 @@ int test() {
         init_cycle_counter();
         start_cycles = snrt_mcycle();
 
-        // Program pass-1's streamer config now so its ~45 CSR writes overlap the DM core's load
-        // DMA below (CSR writes touch only streamer config, not TCDM) instead of sitting on the
-        // critical path after the barrier.
+        // Write the streamer program while the DM core loads the data
         set_simd_streamer_csr((uint32_t)ptr_x, M10_R7_xw_ss, M10_R7_xw_tb, M10_R7_xw_ts,                 //
                               (uint32_t)ptr_scaleshift, M10_R13_vec_ss, M10_R13_vec_tb, M10_R13_vec_ts,  //
                               (uint32_t)ptr_out, M10_W3_xw_ss, M10_W3_xw_tb, M10_W3_xw_ts);
@@ -63,8 +57,7 @@ int test() {
     snrt_cluster_hw_barrier();
 
     if (snrt_global_core_idx() == 0) {
-        // Single fused pass: out = ReLU(x * scale + shift). The R13 stream delivers one
-        // interleaved (scale, shift) pair per channel; n_acc = outputs per pair.
+        // n_acc = outputs per (scale, shift) pair
         set_simbacore_simd_n_acc(seqLen / simdLanes_bf16);
         simd_start(M48_SIMD_FMA_HOLD_BF16_RELU);
         simd_wait();

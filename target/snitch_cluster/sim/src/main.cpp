@@ -1,7 +1,5 @@
-// Copyright 2026 KU Leuven. memsim — entry point.
-// Runs a compiled SNAX app .elf through the dual-hart interpreter + timing
-// World, emitting the same cycle lines the apps print plus a PASS/FAIL line.
-// See target/snitch_cluster/sim/docs/memsim.md.
+// Copyright 2026 KU Leuven. memsim — entry point: runs an app .elf on the dual-hart interpreter and the
+// timing world. Usage: target/snitch_cluster/sim/README.md.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,17 +12,17 @@
 
 int main(int argc, char** argv) {
     const char* elf_path = nullptr;
-    std::string timeline_path;          // --timeline <file>: dump per-engine activity CSV
-    bool quiet = false, verify = true;  // integer layout/BIST cross-check always runs
+    std::string timeline_path;          // --timeline <file>
+    bool quiet = false, verify = true;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--quiet")
             quiet = true;
         else if (a == "--params" && i + 1 < argc)
-            i++;                    // label only, ignored
-        else if (a == "--verify") { /* always on; accepted for back-compat */
+            i++;                    // ignored
+        else if (a == "--verify") { /* default, accepted for compatibility */
         } else if (a == "--timing-only")
-            verify = false;  // escape hatch: skip the check
+            verify = false;
         else if (a == "--timeline" && i + 1 < argc)
             timeline_path = argv[++i];
         else if (a[0] != '-')
@@ -47,20 +45,20 @@ int main(int argc, char** argv) {
     m.fromhost = img.sym("fromhost");
     if (!m.tohost) std::fprintf(stderr, "memsim: warning: no 'tohost' symbol; exit undetectable\n");
 
-    SimWorld world;  // functional datapath + timing
+    SimWorld world;
     world.mem = &m.mem;
     world.set_verify(verify);
     world.set_trace(!timeline_path.empty());
-    // App FP8 golden buffers for the FP32 datapath cross-check (0 if not present).
+    // Reference tensors for the FP32 datapath (0 if absent).
     world.set_goldens(img.sym("M2_oscore_expected"), img.sym("M2_suc_expected"), img.sym("M2_iscore_expected"));
-    // SSM shape params live as uint32 globals in data.h; read their VALUES from .data.
+    // Shape parameters: uint32 globals in data.h.
     auto symval = [&](const char* n) {
         uint32_t a = img.sym(n);
         return a ? m.mem.ld32(a) : 0u;
     };
     world.set_ssm(symval("dState"), symval("xProjDim"), symval("bc_pad_banks"), symval("dtRankUnroll"));
     world.set_p1out(img.sym("M2_dt_BC"), img.sym("M2_suc_x"));
-    // Phase-2 safe-to-start thresholds (the app paces the SUC/isCore release to these gauge counts).
+    // Start counts of the app.
     world.set_s2s(symval("M2_R10_start_cnt"), symval("M2_R11_start_cnt"));
     m.world = &world;
 
@@ -74,8 +72,7 @@ int main(int argc, char** argv) {
     Scheduler sched(m);
     sched.run();
 
-    // Per-engine activity timeline (--timeline <file>): one CSV row per active window, for
-    // plot_timeline.py. engine in {OSCORE,ISCORE,SUC,SWITCHCORE,DMA}; cycles are absolute.
+    // --timeline: one CSV row per active window of an engine.
     if (!timeline_path.empty()) {
         static const char* NAMES[] = {"OSCORE", "ISCORE", "SUC", "SWITCHCORE", "DMA", "TCDM"};
         FILE* f                    = std::fopen(timeline_path.c_str(), "w");
@@ -86,9 +83,7 @@ int main(int argc, char** argv) {
             for (const auto& s : world.trace())
                 std::fprintf(f, "%s,%llu,%llu,%llu\n", NAMES[s.engine], (unsigned long long)s.start,
                              (unsigned long long)s.end, (unsigned long long)s.ideal);
-            // Optimal safe-to-start delays from the schedule sweep, as metadata rows: start=optimal start_cnt,
-            // end=gauge total. plot_timeline.py prints them on the schedule plot. Omitted when the sweep didn't run
-            // (opt < 0).
+            // Result of the safe-to-start sweep: start = smallest safe start count, end = gauge total.
             if (world.s2s_opt_r10() >= 0)
                 std::fprintf(f, "S2S_R10,%ld,%ld,0\n", world.s2s_opt_r10(), world.s2s_total_r10());
             if (world.s2s_opt_r11() >= 0)
@@ -98,15 +93,11 @@ int main(int argc, char** argv) {
                          timeline_path.c_str());
         }
 
-        // Per-cycle streamer-FIFO occupancy (wide CSV: cycle + one column per port), for the FIFO
-        // fullness plot. Path = <timeline>.fifo.csv (strip a trailing .csv, append .fifo.csv) so
-        // plot_timeline.py can find it next to the timeline CSV. Engine (P1/P2), cyc_gemm
-        // (osgemm/isgemm) and cyc_simd (SIMD) invocations all contribute rows; -1 = port idle/absent.
+        // Files next to the timeline: <timeline>.s2s.csv and <timeline>.fifo.csv.
         std::string base = timeline_path;
         if (base.size() >= 4 && base.compare(base.size() - 4, 4, ".csv") == 0) base.resize(base.size() - 4);
 
-        // Safe-to-start hazard-vs-gate sweep (gate R10|R11, gate value, stale-read count), for the
-        // schedule plot's S2S subplot. Path = <timeline>.s2s.csv. Empty if the sweep didn't run.
+        // Sweep: gate (R10 or R11), start count, stale reads.
         const auto& sw10 = world.s2s_sweep_r10();
         const auto& sw11 = world.s2s_sweep_r11();
         if (!sw10.empty() || !sw11.empty()) {
@@ -161,7 +152,7 @@ int main(int argc, char** argv) {
         const SimWorld::TcdmBytes& b = world.tcdm_bytes();
         std::fprintf(stderr, "memsim: TCDM bytes: DMA read %llu, DMA write %llu, idle config %llu\n",
                      (unsigned long long)b.dma_rd, (unsigned long long)b.dma_wr, (unsigned long long)b.idle_cfg);
-        for (int u = 0; u < 8; u++) {  // one line per enabled-unit set (osCore, suCore, isCore) that moved data
+        for (int u = 0; u < 8; u++) {  // one line per set of enabled cores (osCore, suCore, isCore) that moved data
             uint64_t sum = 0;
             for (int p = 0; p < N_PORTS; p++) sum += b.port[u][p];
             if (!sum) continue;
@@ -172,16 +163,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    // PASS/FAIL terminator (mirrors tb_bin.sv so batch_run_report.py scrapes it
-    // identically to a vsim log).
+    // Same last lines as tb_bin.sv, for batch_run_report.py.
     if (!m.exited) {
         std::fprintf(stderr, "memsim: program did not signal exit (deadlock=%d)\n", sched.deadlocked);
         std::printf("[FAILURE] Finished with exit code %2d\n", 1);
         return 1;
     }
-    // The model's verdict is its layout/BIST cross-check, not the app's FP check_result
-    // (the model produces timing + integer/layout, not the bf16/fp8 datapath). See
-    // target/snitch_cluster/sim/docs/memsim.md (Verdict). A deadlock is already caught above.
+    // The verdict is that of the checks of the model, not of the app.
     bool ok = verify ? world.layout_ok() : true;
     if (verify)
         std::fprintf(stderr,

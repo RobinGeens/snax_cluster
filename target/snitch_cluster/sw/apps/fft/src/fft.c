@@ -67,7 +67,7 @@ int test() {
         start_simbacore_and_streamers(0, 0, 0, 0);
         wait_simbacore_and_streamer();
 
-        // Step 2B: retransform the CMUL output: packed real/imag (interleaved every 16 elements) -> separate real/imag
+        // Step 2B: re/im deinterleave
         set_simd_streamer_no_b((uint32_t)ptr_hadamard_out, M6_R7_2B_ss, M6_R7_2B_tb, M6_R7_2B_ts,     // SUC BC
                                (uint32_t)ptr_hadamard_reorder, M6_W3_2B_ss, M6_W3_2B_tb, M6_W3_2B_ts  // isCore out
         );
@@ -102,7 +102,7 @@ int test() {
         // M6_length_hadamard_out);
 
         printf("Test FFT: (%d x %d)\n", seqLen, dModel);
-        printf("%s: %u/%d errors.\n", err ? "FAIL" : "PASS", err, nb_test_samples);
+        printf("%s: %u/%d errors.\n", err ? "FAIL" : "PASS", err, 3 * nb_test_samples);
     }
 
     snrt_cluster_hw_barrier();

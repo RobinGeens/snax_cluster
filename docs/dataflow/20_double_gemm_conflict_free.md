@@ -1,26 +1,10 @@
 # 20. Double GEMM, bank-conflict-free
 
-> **All pages:**
-> [README](README.md) ·
-> [1. OS-core kernels](01_oscore_kernels.md) ·
-> [2. IS-core kernels](02_iscore_kernels.md) ·
-> [3. SIMD / RMSNorm kernels](03_simd_kernels.md) ·
-> [4. Mamba main](04_mamba_main.md) ·
-> [5. FFT family](05_fft.md) ·
-> [6. EinFFT MLP](06_einfft_mlp.md) ·
-> [7. VMamba SS2D](07_vmamba.md) ·
-> [8. Performance optimization](08_performance_optimization.md) ·
-> [9. Async tiling](09_async_tiling.md) ·
-> [12. SUC async](12_suc_async.md) ·
-> [14. RMSNorm tiled](14_rmsnorm_tiled.md) ·
-> **20. Bank-conflict-free double GEMM (this page)** ·
-> [21. Conv downsample (im2col GEMM)](21_conv_downsample.md)
+> [All dataflow pages](README.md)
 
-`double-gemm-conflict-free` runs the same two independent GEMMs in parallel as
-[`is-osgemm-tiled`](../../target/snitch_cluster/sw/apps/is-osgemm-tiled). The two GEMMs share no data; their only coupling is
-TCDM bank bandwidth. This app removes that coupling with a bank-partitioned memory layout, so the
-two cores can never contend for the same bank.
-
+`double-gemm-conflict-free` runs the same two independent GEMMs as
+[`is-osgemm-tiled`](02_iscore_kernels.md#is-osgemm-and-is-osgemm-tiled). A bank-partitioned memory
+layout keeps the two cores from ever contending for the same bank.
 
 ## Disjoint bank halves (skip-128 layout)
 
@@ -42,9 +26,7 @@ Each buffer still costs 2× its logical size, but the wasted half is exactly the
 GEMM owns. So the two heaps share the **same** base (ISGEMM at base + 128), overlapping the same
 address region: OSGEMM fills the low halves, ISGEMM the high halves of the same 256 B blocks. They
 can never share a bank, yet no half is wasted. The resident set is therefore `2·max(OS, IS)`, not
-`2·OS + 2·IS` — when the two GEMMs are balanced this equals the non-partitioned `is-osgemm-tiled`
-footprint. At `seqLen=64, dModel=192, dInner=96` it is **96 KiB** (OS heap 72 KiB, IS heap 96 KiB),
-versus 168 KiB for two end-to-end heaps and 84 KiB for the unpartitioned baseline.
+`2·OS + 2·IS` — when the two GEMMs are balanced this equals the footprint without a partition.
 
 ### Streamer addressing
 
@@ -63,9 +45,7 @@ skip-128 layout, two constraints must hold, which the datagen asserts:
 
 The DM core scatters contiguous L3 inputs into the skip-128 TCDM buffers and gathers the skip-128
 outputs back to contiguous L3 with one 2-D transfer each (128 B blocks, 256 B / 128 B strides).
-The osCore output `D_os` is spilled per tile; the isCore accumulator `CD_is` is gathered to L3 once
-at the end for verification.
-
+The osCore output `D_os` is spilled per tile, the isCore accumulator `CD_is` with the last tile.
 
 ## Full-layer program (`nb_chunks`)
 
@@ -77,17 +57,13 @@ including the `A_os`/bias load and the `CD` gather.
 
 ## The same partition applied to EinFFT MLP
 
-`einfft-double-conflictfree` applies the identical skip-128 idea to the dual-core EinFFT
-MLP of [`einfft-tiled-is-osgemm`](../../target/snitch_cluster/sw/apps/einfft-tiled-is-osgemm) (see
-[6](06_einfft_mlp.md#69-dual-core-variant-einfft-tiled-is-osgemm)). 
+`einfft-double-conflictfree` applies the same skip-128 layout to the dual-core EinFFT MLP of
+[`einfft-tiled-is-osgemm`](06_einfft_mlp.md#65-dual-core-variant-einfft-tiled-is-osgemm).
 
-The new wrinkle is the SIMD fuse that runs after the GEMM. It is single-array (no cross-core
-contention, so its scratch/bias/output buffers stay contiguous), but it reads back the skip-128
-`rr/ii/P` the GEMM left behind. The two readers that touch those buffers — the widen reader over
-`rr/ii` and the folded imag-narrow reader over `P` — therefore walk skip-128 too (`R7_widen` and a
-dedicated `R7_bf16_skip`). Because the skip-128 map is a pure function of the logical offset, a
-reader striding differently from the writer still lands on the same physical bytes, so the read-back
-is correct regardless of the writer's beat stride.
+The SIMD fuse after the GEMM runs alone, so its scratch, bias and output buffers stay contiguous. It
+does read the skip-128 `rr`, `ii` and psum the GEMM left behind, so the readers of those buffers walk
+skip-128 too (`R7_widen` and `R7_bf16_skip`). The map is a pure function of the logical offset, so a
+reader may use another beat stride than the writer did.
 
 ### One GEMM launch per branch
 
@@ -111,13 +87,9 @@ on a mode change SimbaCore is started before the streamers (`gemm_start`, `simd_
 ### Launch chaining
 
 Each (layer, branch) is four launches: the GEMM, the two real-side SIMD passes and the imag narrow.
-Their streamer programs latch at START, so every program is written while the previous launch runs,
-and the next branch's GEMM program behind the imag narrow. Only the SimbaCore mode/shape CSRs, which
-must be written right before START
-([8 §1](08_performance_optimization.md#1-csr-preloading-during-busy-wait)), and the START pulses
-sit between launches.
+Every streamer program is [preloaded](08_performance_optimization.md#1-csr-preloading-during-busy-wait)
+during the previous launch, the next branch's GEMM program during the imag narrow. Only the mode and
+shape CSRs and the START pulses sit between launches.
 
 Both GEMM cores move one `16×24` block per 48 cycles at best (64-bit serial ports), so at
-`dPerB = 24` the launch is port-bound and takes about twice the MAC-bound time.
-
-
+`dPerB = 24` the launch is port-bound and takes twice the MAC-bound time.

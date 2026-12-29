@@ -9,11 +9,11 @@
 int burner() {
     static const uint32_t BURNER_MODE = 0x80000000;
 
-    // Allocation. Let's start by naively allocating space for each individual tensor.
+    // TCDM allocation, one buffer per tensor
     void* tcdm_base_ptr = snrt_l1_next();
     // Phase 1
     uint8_t* ptr_oscore_in        = (uint8_t*)(tcdm_base_ptr + M1_addr_oscore_in);      // P1 & P2
-    uint8_t* ptr_oscore_weight_P1 = (uint8_t*)(tcdm_base_ptr + M1_addr_oscore_weight);  // Can be tiled an overwritten
+    uint8_t* ptr_oscore_weight_P1 = (uint8_t*)(tcdm_base_ptr + M1_addr_oscore_weight);  // Can be tiled and overwritten
     uint8_t* ptr_conv_weight      = (uint8_t*)(tcdm_base_ptr + M1_addr_conv_weight);
     uint8_t* ptr_conv_bias        = (uint8_t*)(tcdm_base_ptr + M1_addr_conv_bias);
     uint8_t* ptr_conv_out         = (uint8_t*)(tcdm_base_ptr + M1_addr_conv_out);       // P1 & P2
@@ -56,7 +56,7 @@ int burner() {
     snrt_cluster_hw_barrier();
 
     uint32_t start_cycles            = 0;
-    uint32_t start_mcycle            = 0;  // Snitch mcycle for timing (perf counter often 0 in sim)
+    uint32_t start_mcycle            = 0;  // Snitch mcycle for timing
     uint32_t simbacore_cycles_phase1 = 0;
     if (snrt_global_core_idx() == 0) {
         printf("\nStarting program: Burner (Phase1 and Phase2)\n\n");

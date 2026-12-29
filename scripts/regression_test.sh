@@ -21,9 +21,7 @@ OUTPUT_ROOT="${ORIG_ROOT}/regression_test_out"
 TIMESTAMP="$(date -u +%Y%m%d_%H%M%S)"
 mkdir -p "${OUTPUT_ROOT}"
 
-# --- Single-runner lock (regression tests only) ---
-# The run builds and simulates in its own clone, so it shares nothing with batch_run.py
-# and does not take its lock; only a second regression test is refused.
+# --- Single-runner lock. batch_run.py has its own. ---
 LOCK_FILE="${ORIG_ROOT}/.regression_test.lock"
 exec 8>"${LOCK_FILE}"
 if ! flock -n 8; then
@@ -57,15 +55,13 @@ BUILD_LOG="${RUN_DIR}/build.log"
 } >&2
 
 # --- Child tracking + teardown ---
-# Every spawned child (build, sims) runs in its own session/process group and its
-# pgid is recorded here; rt_watchdog.sh reads the same file if this script dies
-# without cleanup (kill -9, OOM).
+# Every child (build, sims) runs in its own process group. The pgids are recorded here, also for the watchdog in
+# regression_test_bg.sh.
 PIDS_FILE="${OUTPUT_ROOT}/rt_children.pids"
 : > "${PIDS_FILE}"
 CONTAINER_PREFIX="rtbuild_$$"
 
-# Kill every recorded child process group: TERM, grace, then KILL. A group is only
-# signalled while it still contains one of our tools (guards against PID reuse).
+# Kill the recorded process groups that still contain one of our tools, since a PID can be reused
 kill_children() {
   local sig pg
   for sig in TERM KILL; do
@@ -79,7 +75,7 @@ kill_children() {
     fi
     if [ "${sig}" = TERM ]; then sleep 3; fi
   done
-  # Build containers outlive their podman client; remove them by name.
+  # Remove the build containers by name
   podman ps -a --format '{{.Names}}' 2>/dev/null | grep "^${CONTAINER_PREFIX}_" \
     | xargs -r -n1 podman rm -f >/dev/null 2>&1 || true
   return 0
@@ -93,8 +89,7 @@ WORK_DIR="${TMPDIR_ROOT}/snax_cluster"
 cleanup() {
   kill_children
   echo "Cleaning up temporary build directory: ${TMPDIR_ROOT}" >&2
-  # Best-effort: NFS can briefly hold files of just-killed sims open (.nfs*).
-  # Never die or hang here — a failed rm must not cost results or leak processes.
+  # Best effort: NFS can hold the files of just-killed sims open for a while
   if ! rm -rf "${TMPDIR_ROOT}" 2>/dev/null; then
     sleep 5
     rm -rf "${TMPDIR_ROOT}" 2>/dev/null \
@@ -105,8 +100,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
-# Children must not inherit the lock fd (8>&-): an inherited flock keeps the
-# lock held by any surviving child after this script is killed.
+# 8>&-: a child that inherits the lock fd would hold the lock after this script ends
 echo "Cloning repository into ${WORK_DIR} (committed state only) ..." >&2
 git clone --local --no-hardlinks "${ORIG_ROOT}" "${WORK_DIR}" 2>&1 >&2 8>&-
 
@@ -116,9 +110,7 @@ git -C "${WORK_DIR}" submodule update --init --recursive >&2 8>&-
 
 echo "Temporary clone ready at ${WORK_DIR}" >&2
 
-# Build in the temporary clone: own session/pgroup (recorded for teardown), hard
-# wall-clock cap, and named podman containers so an orphaned build can always be
-# stopped (killing the podman client alone leaves make/sbt running inside).
+# Build in the clone, as a recorded process group with a time limit
 build_rc=0
 setsid env CONTAINER_NAME_PREFIX="${CONTAINER_PREFIX}" \
   timeout -k 120 "${BUILD_TIMEOUT}" bash "${WORK_DIR}/scripts/build_sim.sh" \
@@ -164,9 +156,7 @@ run_one() {
   local test_log="${RUN_DIR}/${name}.log"
   local scratch="${SCRATCH_ROOT}/${name}"
   mkdir -p "${scratch}"
-  # Own session/pgroup (recorded for teardown), resource-capped: a runaway sim
-  # dies alone instead of exhausting server RAM (-v) or filling the volume with
-  # .dasm traces (-f).
+  # Recorded process group, with caps on memory (-v) and file size (-f)
   local rc=0 pid
   (
     cd "${scratch}"
@@ -207,13 +197,10 @@ run_one() {
   simbacore_cycles="$(sed -n 's/.*Simbacore elapsed time:[[:space:]]\+\([0-9]\+\)[[:space:]]\+cycles.*/\1/p' "${test_log}" | tail -n1)"
   total_cycles="$(sed -n 's/.*Snitch elapsed time:[[:space:]]\+\([0-9]\+\)[[:space:]]\+cycles.*/\1/p' "${test_log}" | tail -n1)"
 
-  # Append table row as soon as this test finishes (single-line append is atomic).
-  # This must happen BEFORE any scratch cleanup: a failed rm on NFS used to abort
-  # run_one under set -e and silently drop the row.
+  # Append the summary row before the cleanup, which can fail on NFS
   printf "%-30s %10s %18s %18s\n" "${name}" "${errors}" "${simbacore_cycles:-N/A}" "${total_cycles:-N/A}" >> "${SUMMARY_FILE}"
 
-  # Sweep any vsim descendants the wrapper left behind, then delete the scratch
-  # (best-effort: an NFS straggler must not abort the run).
+  # Kill the vsim descendants that the wrapper left behind, then delete the scratch (best effort)
   pkill -KILL -g "${pid}" 2>/dev/null || true
   rm -rf "${scratch}" 2>/dev/null || true
 }

@@ -5,9 +5,7 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# SUC-tiled datagen: reuses main-tiled's P2 generation (the M2_* tiled constants). The app
-# only uses the SU-core subset (dt/BC, A, D, x, z, y) plus golden z (= M2_oscore_expected) and
-# golden y (= M2_suc_expected); the extra osCore/IS-core M2_* constants are harmless.
+# SUC in isolation, dInner-tiled, on main-tiled's generator. See docs/dataflow/04_mamba_main.md.
 
 import os
 import sys
@@ -21,8 +19,7 @@ sys.path.append(os.path.join(_HERE, "../../main/data"))
 from datagen_base import DataGeneratorBase  # type: ignore[import]
 from datagen_cli import main as datagen_cli_main  # type: ignore[import]
 
-# Load main-tiled's generator by file path (the local file is also named datagen.py, so a plain
-# `from datagen import ...` would re-import THIS module -> circular import).
+# Load main-tiled's generator by path, because this module has the same name
 _spec = importlib.util.spec_from_file_location(
     "_main_tiled_datagen", os.path.abspath(os.path.join(_HERE, "../../main-tiled/data/datagen.py"))
 )
@@ -42,8 +39,7 @@ class DataGenerator(_main_tiled_datagen.DataGenerator):
             self.kwargs.setdefault(key, value)
 
     def run(self):
-        # Both phases are emitted (the shared helper.c references M1_* and M2_*); SUC-tiled's
-        # main.c only consumes the M2_* SU-core subset.
+        # helper.c refers to the constants of both phases
         self.save_params()
         self.check_tiling_constraints()
         self.build_Phase1_data()

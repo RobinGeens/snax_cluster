@@ -48,8 +48,7 @@ class DataGenerator(DataGeneratorBase):
         self.format("uint32_t", "dInner_tile", dInner_tile)
 
     def build_osgemm_data(self):
-        """OSGEMM (mode 3): A_os(seqLen x dModel) x B_os(dModel x dInner) = D_os(seqLen x dInner).
-        Tiles along dInner (N dimension for oscore). Prefix: M3_."""
+        """OSGEMM (mode 3, prefix M3_): D_os (seqLen x dInner) = A_os * B_os, tiled along dInner (its N axis)."""
         mode_id = 3
         assert f"M{mode_id}_OSGEMM" in self.kwargs, f"verify mode_id {mode_id} for OSGEMM"
         Mu = self.kwargs["seqLenUnroll"]
@@ -111,8 +110,7 @@ class DataGenerator(DataGeneratorBase):
         self.build_mode(mode_id, streamers, scalars=scalars, test_data=test_data, tests=tests)
 
     def build_isgemm_data(self):
-        """ISGEMM (mode 4): A_is(seqLen x dInner) x B_is(dInner x dModel) + C = D_is(seqLen x dModel).
-        Tiles along dInner (K dimension for iscore, accumulating). Prefix: M4_."""
+        """ISGEMM (mode 4, prefix M4_): D_is (seqLen x dModel) = C + A_is * B_is, tiled along dInner (its K axis)."""
         mode_id = 4
         assert f"M{mode_id}_ISGEMM" in self.kwargs, f"verify mode_id {mode_id} for ISGEMM"
         assert "M5_ISGEMM_NO_REQUANT" in self.kwargs

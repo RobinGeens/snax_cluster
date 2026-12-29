@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
-"""FIFO-depth sweep library.
-
-Rows      = current batch_run_config jobs, deduped (identical params; alternative
-            implementations of the same (name, model) workload keep the vsim-cheapest).
-Weights   = weights.json: per-row mult (from config comments) x n_layer(stage,model)
-            x model_mix. All editable; two scenarios (default / n_layer=1) supported.
-Objective = sum_r w_r * [vsim_total_r(d0) + model_sc_r(d) - model_sc_r(d0)]
-            (depth deltas measured on the SimbaCore counter where memsim is accurate,
-            overlaid on the vsim wall-clock baseline; SW overhead is depth-independent).
-Cost      = sum_p depth_p * nch_p  (the established fifo_sweep convention).
-"""
+"""FIFO-depth sweep library: the rows, the cached memsim evaluator and the weighted objective. See README.md."""
 import json, os, re, subprocess
 from concurrent.futures import ThreadPoolExecutor
 
@@ -17,7 +7,7 @@ ROOT = "/esat/micas-lapserv11/users/rgeens/snax_cluster"
 CLUSTER = os.path.join(ROOT, "target", "snitch_cluster")
 MEMSIM = os.path.join(CLUSTER, "bin", "snitch_cluster.memsim")
 ELF_CACHE = os.path.join(ROOT, "batch_run_out", ".elf_cache")
-SCRATCH = os.path.dirname(os.path.abspath(__file__))  # sweep home (repo: fifo_sweep/batch_sweep)
+SCRATCH = os.path.dirname(os.path.abspath(__file__))
 CACHE_PATH = os.path.join(SCRATCH, "eval_cache.json")
 
 NCH = [2, 4, 1, 1, 1, 1, 1, 4, 1, 1, 1, 1, 4, 4, 1, 1, 1, 4]  # R0..R13, W0..W3
@@ -105,17 +95,15 @@ class Evaluator:
 
 # ---------------------------------------------------------------- objective
 class Objective:
-    def __init__(self, rows, weights, ev, scenario="default"):
+    def __init__(self, rows, weights, ev):
         self.ev = ev
-        self.scenario = scenario
         self.swept = [r for r in rows if r["swept"]]
         self.const = [r for r in rows if not r["swept"]]
         self.w = {}
         for r in rows:
             wr = weights["rows"][r["jid"]]
-            nl = 1 if scenario == "flat" else wr["n_layer"]
-            self.w[r["jid"]] = wr["mult"] * nl * wr["model_mix"]
-        # baseline model_sc at CURRENT depths (offset calibration anchor)
+            self.w[r["jid"]] = wr["mult"] * wr["n_layer"] * wr["model_mix"]
+        # memsim counts at the CURRENT depths
         base = ev.eval_rows([r["jid"] for r in self.swept], CURRENT)
         self.base_sc = base
         self.const_cc = sum(self.w[r["jid"]] * r["vsim_total"] for r in self.const)

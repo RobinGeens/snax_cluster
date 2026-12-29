@@ -3,9 +3,7 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// 4-way partitioned EinFFT (L = L1 * L2 * L3 * L4), un-tiled (all buffers resident).
-// Bring-up / validation harness for the 4-partition kernel: checks every stage's golden.
-// See docs/dataflow/05_fft.md.
+// Un-tiled 4-way partitioned FFT (L = L1 * L2 * L3 * L4). See docs/dataflow/05_fft.md.
 
 #include "../data/data.h"
 #include "snax-simbacore-lib.h"
@@ -110,8 +108,7 @@ int test() {
         simbacore_cycles += read_simbacore_perf_counter();
         printf("  step done: tw2\n");
 
-        // ===== Step 4B: reorder 2 = m3/m4 transpose (scalar, un-tiled validation only).
-        // Gathers m3 to partition3's K-axis. =====
+        // ===== Step 4B: reorder 2, the m3/m4 transpose (scalar loop) =====
         {
             const int L34v = L3 * L4;
             for (int a = 0; a < L1 * L2; a++)

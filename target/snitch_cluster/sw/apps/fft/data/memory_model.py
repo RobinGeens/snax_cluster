@@ -3,9 +3,7 @@
 # Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
-# Standalone L1 TCDM memory model for the `fft` app (non-tiled).
-# Three-phase FFT: partition1 (ISGEMM), hadamard+reorder (SIMD), partition2 (ISGEMM).
-# All buffers sequential in TCDM — no tiling, no L3 staging.
+# Standalone L1 TCDM memory model for the un-tiled `fft` app: every buffer is resident.
 
 import os
 import sys

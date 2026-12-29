@@ -3,23 +3,7 @@
 # Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
-# Standalone L1 TCDM memory model for the `main-tiled` app.
-#
-# Two-phase Mamba with dInner-axis tiling and L3 ping-pong.
-#
-# Shared FULL (always live across P1 and P2):
-#   oscore_in, iscore_out_P1 (= dt_in for P2), iscore_out_P2
-#
-# Phase 1 ping-pong (×2 each):
-#   oscore_weight_tile, conv_weight_tile, conv_bias_tile,
-#   iscore_weight_tile, conv_out_tile (DMA to L3)
-#
-# Phase 2 ping-pong (×2 each, overlays P1 scratch):
-#   oscore_weight_tile, dt_weight_1_tile, dt_weight_2_tile, dt_bias_tile,
-#   A_tile, D_tile, iscore_weight_tile, x_tile (DMA from L3),
-#   z_tile (DMA to L3), y_tile (DMA to L3)
-#
-# Peak = shared + max(P1_pp, P2_pp)
+# Standalone L1 TCDM memory model for the `main-tiled-oscore` app. See docs/dataflow/09_async_tiling.md.
 
 import os
 import sys
@@ -43,22 +27,22 @@ def build_report(params: dict) -> MemoryReport:
     dState = derived["dState"]
     dtRankUnroll = 6
 
-    report = MemoryReport("main-tiled", {
+    report = MemoryReport("main-tiled-oscore", {
         "seqLen": L, "dModel": dModel, "dInner": dInner,
         "xProjDim": xProjDim, "nb_tiles": nb,
     })
 
-    # Shared FULL buffers
-    len_oscore_in = L * dModel * FP8 // 8
+    # Shared buffers
+    len_oscore_in_ring = params.get("nb_slots", 2) * (L // params["nb_l_tiles"]) * dModel * FP8 // 8
     len_iscore_out_P1 = L * xProjDim * BF16 // 8
     len_iscore_out_P2 = L * dModel * BF16 // 8
 
     shared_bufs = [
-        ("oscore_in",                     len_oscore_in),
+        ("oscore_in ring",                len_oscore_in_ring),
         ("iscore_out_P1 (= dt_in)",      len_iscore_out_P1),
         ("iscore_out_P2",                 len_iscore_out_P2),
     ]
-    report.add_section("Shared FULL (always live)", shared_bufs)
+    report.add_section("Shared (always live)", shared_bufs)
     shared_bytes = sequential_bytes([s for _, s in shared_bufs])
 
     # Phase 1 ping-pong tiles

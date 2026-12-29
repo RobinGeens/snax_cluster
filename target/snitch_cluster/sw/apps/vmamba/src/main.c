@@ -3,16 +3,7 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// VMamba SS2D program.
-//
-// Per direction k:
-//   Phase 1: osCore(in_proj) + SwitchCore(conv1d+SiLU) + IS-core(x_proj)
-//     → conv_out (= Phase 2 SUC x) and iscore_out (= dt+B+C in xProj format)
-//   Phase 2: osCore(z recompute) + SwitchCore(dt_proj) + SUC + IS-core(out_proj)
-//     → z, y (SUC out), iscore_out (final output)
-//
-// Per-direction oscore_in (cross-scanned) and iscore_weight (x_proj) are
-// pre-computed in the Scala data generator and loaded from L3 via DMA.
+// VMamba SS2D. See docs/dataflow/07_vmamba.md.
 
 #include "helper.c"
 #include "snax-simbacore-lib.h"
@@ -84,7 +75,7 @@ int test_ss2d() {
     }
 
     for (uint32_t k = 0; k < K; k++) {
-        // ---- Load per-direction data (pre-flattened in Scala generator) ----
+        // ---- Load the data of direction k ----
         if (snrt_is_dm_core()) {
             snrt_dma_start_1d(ptr_oscore_in, M2_oscore_in_K + k * dir_size_oscore_in, M1_length_oscore_in);
             snrt_dma_start_1d(ptr_iscore_weight_P1, M2_iscore_weight_K + k * dir_size_iscore_weight,
@@ -167,7 +158,7 @@ int test_ss2d() {
     }
     snrt_cluster_hw_barrier();
 
-    // ---- RMSNorm: 8-step SIMD chain ----
+    // ---- RMSNorm ----
     uint16_t* ptr_rms_x             = (uint16_t*)(tcdm_base_ptr + M12_addr_rms_x_bf16);
     uint16_t* ptr_rms_c             = (uint16_t*)(tcdm_base_ptr + M12_addr_rms_const);
     uint16_t* ptr_rms_w             = (uint16_t*)(tcdm_base_ptr + M12_addr_rms_weight);
@@ -210,7 +201,7 @@ int test_ss2d() {
         wait_simbacore_and_streamer();
         rms_cycles += read_simbacore_perf_counter();
 
-        // 1/√  (single RSQRT pass: sqrt then reciprocal)
+        // 1/√
         set_simd_streamer_no_b((uint32_t)ptr_rms_vec, M12_R7_rms_ss, M12_R7_rms_tb, M12_R7_rms_ts,
                                (uint32_t)ptr_rms_vec, M12_W3_rms_ss, M12_W3_rms_tb, M12_W3_rms_ts);
         set_simbacore_simd_mode(M45_SIMD_RSQRT_BF16);

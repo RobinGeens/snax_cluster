@@ -5,8 +5,7 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# 3-way partitioned EinFFT (L = L1 * L2 * L3). See docs/dataflow/05_fft.md §5.3
-# for the stage sequence and the no-software-reorder trick.
+# Un-tiled 3-way partitioned FFT (L = L1 * L2 * L3). See docs/dataflow/05_fft.md.
 
 import pathlib
 import sys
@@ -63,7 +62,7 @@ class DataGenerator(DataGeneratorBase):
         assert L1_padded // dInnerUnroll == L1 // seqLenUnroll
         assert (2 * suc_serial_width_BC) // 8 == 4 * BANK_BYTES, "SIMD input width must be 4 banks"
 
-        # Downsizer accounting (matches fft 2-way)
+        # Downsizer accounting
         b_in_width = self.kwargs["gemm_weight_width"]
         b_array_width = seqLenUnroll * FP8
         b_downsize_factor = b_in_width / b_array_width  # >= 1
@@ -94,14 +93,13 @@ class DataGenerator(DataGeneratorBase):
             "R13_1": psum_bounds_and_strides_1,
             "W3_1": psum_bounds_and_strides_1,
             # Step 2: hadamard 1 (CMul). Cycle order (inner→outer): m2, k1_low, k1_high, d.
-            # The 4th level (k1_high) only fires when L1 > seqLenUnroll.
             "R7_2": (
                 [L2, seqLenUnroll, L1 // seqLenUnroll, dModel],
                 [
                     (L3 * FP8 // 8 // BANK_BYTES) * seqLenUnroll * BANK_BYTES,
                     BANK_BYTES,
                     seqLenUnroll * L2 * L3 * dModel * FP8 // 8,
-                    # d-slice within one bank-transposed M-tile (= L only when L1 == seqLenUnroll).
+                    # next d within one bank-transposed M-tile
                     seqLenUnroll * L2 * L3 * FP8 // 8,
                 ],
                 [seqLenUnroll * BANK_BYTES, L * dModel * FP8 // 8],

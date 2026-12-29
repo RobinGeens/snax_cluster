@@ -1,47 +1,33 @@
 #!/usr/bin/env python3
 """Run a whole batch of simulations from one config file.
 
-Reads an hjson config listing apps and, per app, a list of param-override sets.
-For each (app, override-set) it: generates a temp params file (the tracked
-params_in.hjson as a read-only base + the config overrides), builds the app's
-.elf (in the podman container) with the build pointed at that temp file via the
-PARAMS_IN env var, stages the .elf to a unique path, then launches the vsim. The
-tracked params_in.hjson is never modified. Each run gets its own log file.
+Reads an hjson config listing apps and, per app, a list of param-override sets. Each
+(app, override-set) is a job: the app's .elf is built in the podman container and then
+simulated on the vsim and on the memsim model. The tracked params_in.hjson is never
+modified, a build reads a generated params file instead (PARAMS_IN).
 
 Hardware: the jobs only rebuild their app; run scripts/build_sim.sh before a batch
 run so the RTL, runtime libs and vsim are current. The datagen cache is dropped
 whenever the chisel-ssm revision changes.
 
 Scheduling:
-  * A build's slow part is the chisel-ssm/sbt datagen, and only its *first*
-    occurrence for a given data shape pays it -- the result is cached under
-    .datagen_cache/ and every later build of that shape just untars it. sbt is
-    memory-heavy and cannot run two at a time. So builds split into two lanes,
-    classified up front by replicating the makefile's datagen-cache check:
-      - Datagen lane: ONE serial worker for jobs whose data is NOT yet cached
-        (each runs at most one sbt). A slow datagen here no longer blocks others.
-      - Fast-build pool: `build_parallel` workers for jobs whose data IS cached
-        (guaranteed cache hit -> no sbt -> just compile). These run concurrently.
-    The two lanes run at the same time, so a 2-hour datagen for one shape no
-    longer stalls dozens of already-cached compiles.
-  * Builds of the SAME app are still serialized (shared per-app build dir +
-    generated/data dir); different apps build in parallel. So same-app cached
-    builds wait behind that app's slow datagen, but every other app proceeds.
-  * Sims run concurrently, bounded by `max_parallel` (the OOM knob).
-  * A build does not wait for its sim to finish before the next build starts.
-  * Robustness: one batch run at a time (flock; regression_test.sh builds in its own
-    clone and has its own lock); every child runs in its own recorded process group; a watchdog reaps
-    everything if the orchestrator dies uncleanly (kill -9/OOM); per-sim ulimits
-    (vsim_vmem_gb / vsim_fsize_gb) contain runaway sims; leftovers of dead runs
-    are swept at startup.
+  * Datagen lane: one serial worker for the jobs whose golden data is not cached yet,
+    because sbt is memory-heavy and cannot run two at a time.
+  * Fast-build pool: `build_parallel` workers for the jobs whose data is cached, which
+    only compile.
+  * Builds of the same app are serialized, because they share its build and
+    generated/data directories.
+  * Sims run concurrently, bounded by `max_parallel` (the OOM knob). Builds do not wait
+    for them.
 
-Results are merged into ONE persistent report at the repo root (<root>/report.md
-+ report.json). The merge is self-cleaning per JOB (app__tag): rerunning a config
-overwrites only its own row and keeps every other, so configs you removed/commented
-out persist (flagged stale + sorted to the bottom). A Batch run column records which
-timestamped batch run each number came from. View it
-separately with:
-    python3 scripts/batch_run_report.py            # run from the repo root
+Robustness:
+  * One batch run at a time (flock). regression_test.sh builds in its own clone and has
+    its own lock.
+  * Every child runs in its own recorded process group. A watchdog reaps them if the
+    orchestrator dies uncleanly, and the next run sweeps what is left.
+  * Per-sim ulimits (vsim_vmem_gb, vsim_fsize_gb) contain runaway sims.
+
+The results go into the persistent report of batch_run_report.py.
 
 Usage (run from anywhere in the repo):
     python3 scripts/batch_run.py                       # uses <root>/batch_run_config.hjson
@@ -71,10 +57,8 @@ import batch_run_report
 # (guards every sweep against PID reuse).
 _SWEEP_MARKS = ("vsim", "snitch_cluster", "memsim", "podman", "timeout", "plot_timeline")
 
-# Standalone reaper (see _start_watchdog): blocks on a pipe from the orchestrator;
-# when the orchestrator dies in ANY way (incl. SIGKILL/OOM, which skip
-# terminate_all) the pipe EOFs and every recorded child process group plus this
-# run's build containers are torn down. After a clean exit it finds nothing.
+# Standalone reaper, started by _start_watchdog. It blocks on a pipe from the orchestrator. When the pipe closes,
+# however the orchestrator ended, it kills the recorded process groups and the build containers of this run.
 _WATCHDOG_SRC = r"""
 import os, signal, subprocess, sys, time
 
@@ -131,11 +115,9 @@ print("watchdog done", flush=True)
 
 CONTAINER = "ghcr.io/kuleuven-micas/snax:main"
 VSIM_BIN = "bin/snitch_cluster.vsim"
-# Cycle-accurate memory-simulator model: a host-side drop-in for the .vsim (no
-# podman, no license, orders of magnitude faster). Run per job alongside the
-# vsim; its Simbacore/Snitch/error lines are scraped into the report's Model cols.
+# Host-side memory simulator, run per job next to the vsim. Its results fill the Model columns of the report.
 MEMSIM_BIN = "bin/snitch_cluster.memsim"
-# chisel-ssm revision the datagen cache was filled with (the cache key is data shape only).
+# chisel-ssm revision the datagen cache was filled with
 DATAGEN_CACHE_REV = ".datagen_cache/.chisel_ssm_rev"
 
 
@@ -178,13 +160,8 @@ class BatchRun:
         out = subprocess.check_output(["bender", "path", "chisel-ssm"], cwd=self.root, stderr=subprocess.DEVNULL)
         self.chisel = os.path.normpath(out.decode().strip())
         self.cluster = os.path.join(self.root, "target", "snitch_cluster")
-        # Only ONE batch run may run at a time: concurrent batch runs share each
-        # app's build dir, the chisel-ssm/sbt datagen cache and the root
-        # report.json -- running two corrupts builds and results. (regression_test.sh
-        # builds in its own clone and has its own lock, so it may run alongside.)
-        # The OS releases the lock automatically if we die. --remodel
-        # skips it: it neither builds, vsims, nor touches params_in, and the report
-        # is rewritten atomically, so it is safe alongside a live run.
+        # One batch run at a time, because they share the build dirs, the datagen cache and report.json. The OS releases
+        # the lock when the process dies. --remodel and --prune skip it.
         self._lock_fd = None
         if not skip_lock:
             self._lock_fd = open(os.path.join(self.root, ".batch_run.lock"), "w")
@@ -209,34 +186,31 @@ class BatchRun:
             self.cfg = hjson.load(f)
 
         self.max_parallel = int(self.cfg.get("max_parallel", 2))
-        # Number of concurrent fast (cache-hit) compiles. The serial datagen lane
-        # runs alongside these, so total concurrent builds peak at build_parallel+1.
+        # Concurrent compiles with cached data, the datagen lane comes on top
         self.build_parallel = int(self.cfg.get("build_parallel", 4))
         # Per-run wall-clock cap in seconds; 0 disables (default: none).
         self.timeout = int(self.cfg.get("timeout", 0))
         # Build (podman make) wall-clock cap; 0 disables
         self.build_timeout = int(self.cfg.get("build_timeout", 0))
-        # Per-sim resource caps [GiB]; 0 disables. A runaway sim then dies alone
-        # instead of exhausting server RAM (address space) or filling the volume
-        # with .dasm traces (file size).
+        # Caps per sim on address space and file size (.dasm traces) [GiB], 0 disables them
         self.vsim_vmem_gb = int(self.cfg.get("vsim_vmem_gb", 48))
         self.vsim_fsize_gb = int(self.cfg.get("vsim_fsize_gb", 32))
-        # Global default for `force`; an individual param-set may override it with its
-        # own `force` key. `force: false` (or --no-redo) => fully skip a job whose last
-        # run already produced a result: no build, no vsim, no memsim -- the report just
-        # keeps its last stored row verbatim. build_fail / timeout / no_result always rerun.
+        # Default of `force`, which a param set can override. With `force: false` a job with a stored result is not
+        # built or simulated on the vsim again, see _mark_cached.
         self.force = bool(self.cfg.get("force", True))
         self.cached_jobs = []
 
-        # The single, persistent report lives at the repo root and accumulates
-        # across batch runs; each run's logs/elfs go in their own timestamped dir.
+        # Args outside the datagen cache key: the filter-out patterns of CACHE_ARGS in common-datagen.mk
+        with open(os.path.join(self.cluster, "sw", "apps", "common-datagen.mk")) as f:
+            patterns = re.search(r"^CACHE_ARGS\s*:=\s*\$\(filter-out ([^,]+),", f.read(), re.M).group(1)
+        self.cache_key_drop = tuple(p.rstrip("%") for p in patterns.split())
+
+        # The report lives at the repo root, the logs and elfs of each run in their own timestamped dir
         self.report_dir = self.root
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         self.rundir = os.path.join(self.root, "batch_run_out", ts)
         os.makedirs(self.rundir, exist_ok=True)
-        # Every spawned child's process group is recorded here so the watchdog (or
-        # the next run's stale sweep) can kill it even if this orchestrator dies
-        # without cleanup.
+        # Process groups of all children, for the watchdog and the sweep of the next run
         self.pgids_path = os.path.join(self.rundir, ".pgids")
 
         self.sim_sem = threading.Semaphore(self.max_parallel)
@@ -244,25 +218,19 @@ class BatchRun:
         self.sim_threads = []
         self.sim_threads_lock = threading.Lock()
 
-        # Every child (podman build, vsim) is launched in its own process group
-        # and tracked here so the whole tree can be torn down on cancel.
+        # Running children, to kill their process groups on cancel
         self.procs = {}  # pid -> Popen
         self.procs_lock = threading.Lock()
         self.aborted = threading.Event()
-        # Names of live build containers. Killing the `podman run` client does NOT
-        # stop the container (conmon keeps it alive, reparented to init), so we
-        # name each one and `podman rm -f` it on teardown -- the only reliable way
-        # to kill an orphaned build. Guarded by procs_lock.
+        # Names of the live build containers, see _podman_rm. Guarded by procs_lock.
         self.build_containers = set()
         self._build_seq = 0
-        # Per-app build lock: all builds of one app (datagen lane + fast pool)
-        # share its generated/data + build dir, so only one may `make` at a time.
-        # Different apps build concurrently. _app_locks_guard guards lazy creation.
+        # One build lock per app. _app_locks_guard guards their creation.
         self._app_locks = defaultdict(threading.Lock)
         self._app_locks_guard = threading.Lock()
 
         self.jobs = self._build_job_list()  # ordered list per lane
-        self._mark_cached()  # tag jobs whose vsim should be reused (still built + memsim'd)
+        self._mark_cached()  # tag the jobs that reuse their stored vsim result
         self.status = {
             "rundir": self.rundir,
             "config_path": self.config_path,
@@ -285,9 +253,7 @@ class BatchRun:
                     "dModel": job["dModel"],
                     "n_tiles": job["n_tiles"],
                     "log": job["id"] + ".log",
-                    # Cached = fully skipped this run (no build/vsim/memsim); the merge
-                    # keeps the stored row verbatim. Start it `done` so it never renders
-                    # as queued -- nothing will run for it.
+                    # Cached jobs start as `done`, so that they never show as queued
                     "cached": job["cached"],
                     "state": "done" if job["cached"] else "queued",
                     "rc": None,
@@ -301,10 +267,8 @@ class BatchRun:
         missing_errors = []  # strict-validation failures, reported all at once
         for entry in self.cfg["runs"]:
             app = entry["app"]
-            # Base params = the app's tracked params_in.hjson. Every key here must
-            # be given explicitly by each config param-set: a config must be a
-            # complete spec, never silently inheriting a value (e.g. dInner) from
-            # params_in.hjson, since a stale default produces wrong/invalid data.
+            # Every key of the app's params_in.hjson must also be given by each param set, so that no stale default is
+            # inherited silently
             base = {}
             bpath = self.params_path(app)
             if os.path.exists(bpath):
@@ -314,15 +278,10 @@ class BatchRun:
             lane = []
             for overrides in param_sets:
                 overrides = dict(overrides)
-                # `force` is a scheduling directive, not a workload param: pull it out
-                # before validation/datagen so it never reaches params/data.h. None =
-                # inherit the global `force`.
+                # Not workload params: `force` (None inherits the global one) and the labels for the Name and Model
+                # columns of the report
                 force = overrides.pop("force", None)
-                # `name` is an optional user-defined label for the report's Name column;
-                # like `force` it is display-only, so pull it out before validation/datagen.
                 name = overrides.pop("name", None)
-                # `model` is an optional user-defined label for the report's Model column
-                # (e.g. "IN Simba-L"); display-only, pulled out just like `name`.
                 model = overrides.pop("model", None)
                 missing = [k for k in base if k not in overrides]
                 if missing:
@@ -343,9 +302,9 @@ class BatchRun:
                         "id": jid,
                         "app": app,
                         "tag": tag,
-                        "name": name,  # optional user-defined label for the report
-                        "model": model,  # optional user-defined model label for the report
-                        "force": force,  # None => inherit global; else per-set override
+                        "name": name,
+                        "model": model,
+                        "force": force,
                         "overrides": overrides,
                         "all_params": dict(eff),
                         "seqLen": _pick(eff, "seqLen", "dim0"),
@@ -370,17 +329,10 @@ class BatchRun:
         return self.force if job["force"] is None else bool(job["force"])
 
     def _mark_cached(self):
-        """Tag jobs that should be fully skipped rather than rerun (sets job["cached"]).
+        """Set job["cached"] for the jobs that reuse their stored vsim result.
 
-        A job is cached iff its effective force is false AND its last recorded run in the
-        persistent report.json actually completed: state `done`, a real error count, NOT
-        crashed, and real cycle counts (a crash can still print a spurious error line but
-        never produces cycle counts). force=true jobs (the default) are never cached.
-        build_fail, timeout, no_result (done but no error line) and crashes / no-cycle runs
-        always rerun.
-
-        Cached jobs are skipped completely: no .elf build, no vsim, no memsim model. The
-        report merge keeps their last stored row verbatim (re-stamped as reused on this run)."""
+        A job is cached if its effective force is false and its last run in report.json completed: state `done`, an
+        error count, cycle counts and no crash. A cached job is not built, and only memsim runs again."""
         report = {}
         report_path = os.path.join(self.report_dir, "report.json")
         if os.path.exists(report_path):
@@ -394,9 +346,7 @@ class BatchRun:
         for lane in self.jobs:
             for job in lane:
                 prev = report.get(job["id"], {})
-                # A crash can reach state `done` and still print a spurious error line, but it
-                # never produces cycle counts -- require real cycles and no crash flag so such
-                # jobs (and any no-cycle run) rerun instead of being cached forever.
+                # A crashed run can reach `done` with an error line too, but it has no cycle counts
                 has_cycles = (prev.get("simbacore") not in (None, "", "None")) or (
                     prev.get("total") not in (None, "", "None")
                 )
@@ -409,8 +359,7 @@ class BatchRun:
                 job["cached"] = (not self._job_force(job)) and produced_result
                 (cached if job["cached"] else kept).append(job["id"])
         self.cached_jobs = cached
-        # Stashed for the end-of-run summary (the live render clears the screen, so a
-        # print here would be wiped immediately).
+        # For the end-of-run summary, because the live view clears the screen
         self.no_redo_summary = (kept, cached)
 
     # --- status helpers ---
@@ -436,11 +385,8 @@ class BatchRun:
 
     # --- build / run primitives ---
     def write_temp_params(self, job):
-        """Write the job's full params to a temp file in the rundir and return
-        its path (or None for a params-less app like nop). The tracked
-        params_in.hjson is never modified -- the build reads this file instead,
-        via the PARAMS_IN env var. The temp file lives under the repo root so it
-        is visible at the same path inside the podman container."""
+        """Write the job's full params to a temp file in the rundir and return its path, or None for an app without
+        params. The rundir lies in the repo, which the container sees at the same path."""
         if not os.path.exists(self.params_path(job["app"])):
             if job["overrides"]:
                 raise FileNotFoundError(
@@ -452,14 +398,12 @@ class BatchRun:
             hjson.dump(job["all_params"], f)
         return path
 
-    # --- child process management (every child runs in its own process group
-    #     so cancelling the orchestrator tears down the whole bash+vsim tree) ---
+    # --- child process management ---
     def _spawn(self, cmd, stdout):
         p = subprocess.Popen(cmd, cwd=self.cluster, stdout=stdout, stderr=subprocess.STDOUT, start_new_session=True)
         with self.procs_lock:
             self.procs[p.pid] = p
-        # start_new_session makes the child its own group leader; record the pgid
-        # for the watchdog / next run's stale sweep.
+        # start_new_session makes the child the leader of its own process group
         try:
             with open(self.pgids_path, "a") as f:
                 f.write(f"{p.pid}\n")
@@ -492,9 +436,8 @@ class BatchRun:
 
     @staticmethod
     def _podman_rm(name):
-        """Force-remove a build container by name. The container outlives its
-        `podman run` client (conmon detaches it), so killing the client's process
-        group is not enough -- this is what actually stops an orphaned build."""
+        """Force-remove a build container by name. The container outlives its `podman run` client, so killing the
+        client's process group does not stop the build."""
         try:
             subprocess.run(
                 ["podman", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30
@@ -514,37 +457,23 @@ class BatchRun:
                 p.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 self._killpg(p, signal.SIGKILL)
-        # Killing the client leaves the container running -- remove it explicitly.
         with self.procs_lock:
             names = list(self.build_containers)
         for name in names:
             self._podman_rm(name)
 
-    # Scheduling keys that common-datagen.mk filters OUT of the datagen cache key
-    # (they affect data.h packing / safe-to-start, not the sbt golden data shape).
-    _CACHE_KEY_DROP = ("nb_tiles", "nb_l_tiles", "nb_slots", "nb_dt_tiles", "nb_dt_slots", "safe_to_start", "force")
-
     def _cache_args(self, job):
-        """Replicate common-datagen.mk's CACHE_ARGS: the job's effective params as
-        `key=value`, in params-file order, minus the scheduling keys. Used only to
-        decide which lane a job goes in -- the build's own make re-checks the cache
-        for correctness, so a misclassification only ever costs scheduling, never data."""
-        parts = [
-            f"{k}={v}" for k, v in job["all_params"].items() if not any(k.startswith(p) for p in self._CACHE_KEY_DROP)
-        ]
-        return " ".join(parts)
+        """The job's CACHE_ARGS of common-datagen.mk. Only picks the lane, the build checks the cache itself."""
+        args = (f"{k}={v}" for k, v in job["all_params"].items())
+        return " ".join(a for a in args if not a.startswith(self.cache_key_drop))
 
     def _datagen_ready(self, job):
-        """True iff this job's sbt golden data is already cached -- i.e. its `make`
-        will hit .datagen_cache and run NO sbt. Mirrors the makefile check exactly
-        (md5(CACHE_ARGS) names the tar, and the stored .args must match), so it can
-        never report a hit where make would miss => the fast pool never spawns sbt."""
+        """Whether the job's golden data is in the datagen cache, so that its `make` runs no sbt."""
         if not os.path.exists(self.params_path(job["app"])):
             return True  # params-less app (e.g. nop): no datagen at all
         cargs = self._cache_args(job)
         cache_dir = os.path.join(self.cluster, ".datagen_cache", job["app"])
-        # The makefile names the tar md5("$CACHE_ARGS\n") (echo adds a newline) but
-        # writes the .args body with printf (no newline) -- mirror both exactly.
+        # The makefile hashes the args with a trailing newline and stores them without
         key = hashlib.md5((cargs + "\n").encode()).hexdigest()
         tar = os.path.join(cache_dir, key + ".tar")
         args_file = os.path.join(cache_dir, key + ".args")
@@ -561,20 +490,9 @@ class BatchRun:
             return self._app_locks[app]
 
     def build(self, app, params_path, blog):
-        # PARAMS_IN points both make (WORKLOAD_PARAMS) and datagen.py at the
-        # generated temp params file instead of the tracked params_in.hjson.
         env_args = ["-e", f"PARAMS_IN={params_path}"] if params_path else []
-        # `make clean` first: the repo lives on NFS and the build runs in podman,
-        # so make's mtime-based incremental rebuild is unreliable across jobs --
-        # a freshly written temp params file can appear OLDER than an existing
-        # data.h, so make skips regenerating data.h (or recompiling main.c) and
-        # the job builds against the previous job's params. Each job has different
-        # params, so there is no useful incremental state to keep anyway. clean
-        # removes only the app's data.h + build/ (the shared simbacore lib,
-        # snRuntime and the sbt datagen cache live elsewhere and are preserved).
-        # Name the container so it can be force-removed on timeout/abort: killing
-        # the `podman run` client alone leaves the container (and its make/sbt)
-        # running. The seq makes the name unique across this run's builds.
+        # Clean first: on NFS, make may take the new params file as older than data.h and keep the data of another job.
+        # The container gets a name for _podman_rm.
         with self.procs_lock:
             self._build_seq += 1
             name = f"batchbuild_{os.getpid()}_{self._build_seq}"
@@ -611,22 +529,14 @@ class BatchRun:
                 return 124
             finally:
                 self._reap(p)
-                # Always tear the container down: --rm handles the clean-exit case,
-                # but on abort the client is killed and only rm -f stops the rest.
+                # --rm only covers a clean exit
                 self._podman_rm(name)
                 with self.procs_lock:
                     self.build_containers.discard(name)
 
     def run_memsim(self, jid, elf):
-        """Run the cycle-accurate memsim model on the staged .elf into
-        `<jid>.memsim.log`. Host-side and fast (no license), so it runs ungated
-        by the vsim semaphore. Its result is supplementary -- it never changes
-        the job state (the vsim/RTL run still drives Status); the report just
-        scrapes this log for the Model error/SimbaCore/Total columns. Skipped
-        silently if the model binary was never built.
-
-        Also asks memsim for a `--timeline` CSV and renders it to a per-engine
-        activity + TCDM-bandwidth timeline plot (`<jid>.timeline.png`)."""
+        """Run memsim on the staged .elf into `<jid>.memsim.log` and plot its timeline. The result only fills the Model
+        columns of the report, the job state follows the vsim. Skipped if the memsim binary was never built."""
         if not os.path.exists(os.path.join(self.cluster, MEMSIM_BIN)):
             return
         log = os.path.join(self.rundir, jid + ".memsim.log")
@@ -644,16 +554,13 @@ class BatchRun:
         self.make_timeline_plot(jid, csv)
 
     def make_timeline_plot(self, jid, csv):
-        """Render the timeline CSV to `<jid>.timeline.png` via sim/plot_timeline.py.
-        Best-effort (needs matplotlib): a missing CSV (e.g. memsim timed out) or any
-        plotter failure is non-fatal and never changes the job state, exactly like the
-        supplementary memsim log."""
+        """Render the timeline CSV to `<jid>.timeline.png` via sim/plot_timeline.py. A failure does not affect the
+        job."""
         plotter = os.path.join(self.cluster, "sim", "plot_timeline.py")
         if not os.path.exists(csv) or not os.path.exists(plotter):
             return
         png = os.path.splitext(csv)[0] + ".png"  # <jid>.timeline.png
-        # Hand the plotter the real app + overrides so the title is readable
-        # `key=value` params, not the crammed underscore tag from the filename.
+        # App and overrides for the title of the plot
         info = self.status["jobs"].get(jid, {})
         cmd = [sys.executable, plotter, "--csv", csv, "-o", png]
         if info.get("app"):
@@ -672,11 +579,7 @@ class BatchRun:
                 self._reap(p)
 
     def run_sim(self, jid, elf):
-        """Run the memsim model + one vsim; the vsim is gated by the parallelism
-        semaphore. (Cached/force:false jobs are skipped before they reach here.)
-
-        The staged .elf is only needed for the duration of these runs, so it is
-        deleted afterwards (pass/fail/timeout/abort) to keep the out folder small."""
+        """Run memsim, then the vsim when a simulation slot is free, and delete the staged .elf."""
         log = os.path.join(self.rundir, jid + ".log")
         try:
             if not self.aborted.is_set():
@@ -708,10 +611,7 @@ class BatchRun:
     def _build_order(self):
         """Round-robin across apps: appA[0], appB[0], ..., appA[1], appB[1], ...
 
-        Builds are inherently serial (shared chisel-ssm/sbt datagen and per-app
-        build dir), so interleaving lets each program's FIRST run build -- and
-        therefore start simulating -- as early as possible, instead of one app
-        monopolising the builder and starving the others."""
+        The first run of every app thus builds, and starts to simulate, as early as possible."""
         order = []
         for i in range(max((len(lane) for lane in self.jobs), default=0)):
             for lane in self.jobs:
@@ -720,18 +620,13 @@ class BatchRun:
         return order
 
     def _process_job(self, job):
-        """Build one job, stage its elf, and dispatch its sim; or, for a force:false
-        cached job, just re-run the fast memsim. The make + elf-stage run under the
-        app's exclusive lock so concurrent same-app builds can't clobber each other's
-        generated/data dir or build/<app>.elf."""
+        """Build one job, stage its elf and dispatch its sim. A cached job only runs memsim on its stored elf."""
         if self.aborted.is_set():
             return
         jid, app = job["id"], job["app"]
         elf_cache = os.path.join(os.path.dirname(self.rundir), ".elf_cache")
         if job["cached"]:
-            # force:false reuses the EXPENSIVE vsim, but memsim is sub-second host-side, so never
-            # cache it: re-run it every batch on the persisted .elf -> the Model columns track the
-            # current binary. No rebuild, no vsim. (Bootstrap the .elf_cache with `--remodel`.)
+            # Runs in every batch, so that the Model columns follow the current memsim. --remodel fills the elf cache.
             cached_elf = os.path.join(elf_cache, jid + ".elf")
             if os.path.exists(cached_elf):
                 self.run_memsim(jid, cached_elf)
@@ -743,16 +638,14 @@ class BatchRun:
             if self.aborted.is_set():
                 return
             rc = self.build(app, params_path, os.path.join(self.rundir, jid + ".build.log"))
-            # Stage the elf while still holding the lock, before another same-app
-            # build can overwrite build/<app>.elf.
+            # Stage the elf before another build of this app can overwrite it
             if rc == 0:
                 shutil.copy2(self.built_elf(app), staged)
         if rc != 0:
             # On abort the build was killed: leave it queued, not build_failed.
             self.set_state(jid, "queued" if self.aborted.is_set() else "build_failed", rc=rc)
             return
-        # Persist it (keyed on the stable job id) so future force:false runs can re-run the fast
-        # memsim model on it without rebuilding -> the Model columns never go stale.
+        # Keep the elf for later batches in which the job is cached
         os.makedirs(elf_cache, exist_ok=True)
         shutil.copy2(staged, os.path.join(elf_cache, jid + ".elf"))
         # Dispatch the sim asynchronously and move on to the next build.
@@ -762,11 +655,8 @@ class BatchRun:
         t.start()
 
     def build_worker(self):
-        """Two concurrent build lanes (see the module docstring's Scheduling note):
-        a serial datagen lane for not-yet-cached jobs (one sbt at a time) and a
-        `build_parallel`-wide pool for cache-hit compiles, so one slow datagen no
-        longer blocks dozens of already-cached builds. Returns once every build is
-        done (each having dispatched its own sim)."""
+        """Build all jobs in the two lanes of the module docstring. Returns once every build is done and has dispatched
+        its sim."""
         cached, ready, needs = [], [], []
         for job in self._order:
             if job["cached"]:
@@ -776,7 +666,7 @@ class BatchRun:
             else:
                 needs.append(job)
 
-        # Fast pool: cheap memsim-only cached jobs + cache-hit compiles (no sbt).
+        # Fast pool: the cached jobs, which only run memsim, and the compiles with cached data
         pool_q = queue.Queue()
         for job in cached + ready:
             pool_q.put(job)
@@ -822,11 +712,8 @@ class BatchRun:
         return cmds
 
     def _sweep_stale(self):
-        """Kill leftovers of previous runs that died without cleanup (the vector for
-        stale make/vsim processes piling up server-wide): process groups recorded in
-        old rundirs' .pgids files that still contain our tools, and batch/regression
-        build containers whose owning PID is dead. The lock excludes other batch runs and
-        the dead-owner check spares a concurrently running regression test."""
+        """Kill the leftovers of runs that died without cleanup: recorded process groups that still contain our tools,
+        and build containers whose owner is dead. A running regression test keeps its containers."""
         out_root = os.path.dirname(self.rundir)
         swept = 0
         for d in sorted(os.listdir(out_root)):
@@ -870,8 +757,7 @@ class BatchRun:
             print(f"[batch_run] swept {swept} stale process group(s)/container(s) left by dead runs")
 
     def _start_watchdog(self):
-        """Spawn the _WATCHDOG_SRC reaper with a pipe held by this process; it acts
-        the moment the pipe EOFs, i.e. on ANY death of the orchestrator."""
+        """Start the _WATCHDOG_SRC reaper on a pipe held by this process."""
         self._watchdog = subprocess.Popen(
             [sys.executable, "-c", _WATCHDOG_SRC, self.pgids_path, f"batchbuild_{os.getpid()}_"],
             stdin=subprocess.PIPE,
@@ -947,8 +833,8 @@ class BatchRun:
         kept, cached = self.no_redo_summary
         if cached:
             print(
-                f"  force:false: ran {len(kept)} job(s); fully skipped {len(cached)} cached "
-                f"job(s) (no build/vsim/memsim -- kept stored row)."
+                f"  force:false: ran {len(kept)} job(s); skipped the build and vsim of {len(cached)} cached "
+                f"job(s) (kept the stored vsim result, memsim only)."
             )
             for jid in cached:
                 print(f"    skipped {jid}")
@@ -962,8 +848,7 @@ class BatchRun:
         sys.stdout.flush()
 
     def _probe_elf_config(self, elf):
-        """Read the (seqLen, dModel) an elf was built for, straight out of memsim's --acc line, so a
-        build/<app>.elf can be matched to the right job without trusting the (churned) build dir."""
+        """Read the (seqLen, dModel) an elf was built for from memsim's --acc line."""
         try:
             env = {**os.environ, "MEMSIM_ACC": "1"}
             out = subprocess.run(
@@ -975,15 +860,12 @@ class BatchRun:
         return (m.group(1), m.group(2)) if m else None
 
     def remodel(self):
-        """--remodel: re-run ONLY the fast memsim model on every cached/buildable elf and refresh the
-        report's Model columns, reusing the stored vsim (no build, no vsim). Seeds .elf_cache from each
-        app's current build/<app>.elf, matched to a job by the config the elf embeds."""
+        """--remodel: run only memsim, on every cached or built elf, and refresh the Model columns of the report. Seeds
+        .elf_cache from each app's build/<app>.elf, matched to a job by the config in the elf."""
         elf_cache = os.path.join(os.path.dirname(self.rundir), ".elf_cache")
         os.makedirs(elf_cache, exist_ok=True)
         jobs = [j for lane in self.jobs for j in lane]
-        # Mark EVERY job cached up front: the merge then keeps each stored row's vsim verbatim and only
-        # refreshes the Model columns for jobs we actually re-memsim below (else a non-cached job with no
-        # fresh log this run would get its existing row blanked).
+        # Mark every job cached, so that the merge keeps the stored vsim columns
         for j in jobs:
             self.status["jobs"][j["id"]]["cached"] = True
             self.status["jobs"][j["id"]]["state"] = self.status["jobs"][j["id"]].get("state", "done")
@@ -998,15 +880,14 @@ class BatchRun:
             cfg = self._probe_elf_config(be)
             if not cfg:
                 continue
-            # Only seed when EXACTLY ONE job matches the elf's (seqLen, dModel): otherwise we can't tell
-            # which config the single build/ elf actually is -> don't risk caching it under the wrong id.
+            # Only seed if a single job matches, otherwise the elf may belong to another one
             matches = [j for j in applist if (str(j.get("seqLen")), str(j.get("dModel"))) == cfg]
             if len(matches) != 1:
                 continue
             dst = os.path.join(elf_cache, matches[0]["id"] + ".elf")
             if not os.path.exists(dst):
                 shutil.copy2(be, dst)
-        # memsim every job that now has a cached elf; mark it cached so the merge keeps the stored vsim.
+        # Run memsim on every job that now has a cached elf
         n = 0
         for j in jobs:
             jid = j["id"]
@@ -1023,9 +904,7 @@ class BatchRun:
         print(f"  Report: {os.path.join(self.report_dir, 'report.md')}")
 
     def prune(self):
-        """--prune: drop report.json rows whose job id is no longer in the current config -- dead
-        configs left over from renamed params (e.g. a new key changing the app__tag). The merge keeps
-        such rows forever by design ('prune by hand'); this is that hand. Backs up report.json first."""
+        """--prune: drop the report.json rows whose job is no longer in the config. Backs up report.json first."""
         cur_ids = {j["id"] for lane in self.jobs for j in lane}
         report_path = os.path.join(self.report_dir, batch_run_report.REPORT_JSON)
         rep = batch_run_report._read_json(report_path) or {"jobs": {}}
@@ -1051,9 +930,9 @@ def main():
     ap.add_argument(
         "--no-redo",
         action="store_true",
-        help="force every job to force:false: fully skip configs that already produced a "
-        "result (PASS or errors) -- no build, no vsim, no memsim; the report keeps their last "
-        "stored row. New configs and ones whose last run was build_fail/timeout/no_result still "
+        help="force every job to force:false: skip the build and vsim of configs that already produced a "
+        "result (PASS or errors) and only run memsim on their stored elf; the report keeps their last "
+        "vsim result. New configs and ones whose last run was build_fail/timeout/no_result still "
         "run. Overrides per-config `force`.",
     )
     ap.add_argument(

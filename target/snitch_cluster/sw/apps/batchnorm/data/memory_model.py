@@ -5,10 +5,7 @@
 #
 # Standalone L1 TCDM memory model for the `batchnorm` app.
 #
-# Folded BatchNorm + ReLU: a single SIMD per-channel-affine pass, no tiling. The
-# activations x, the lane-duplicated scale and shift vectors, and the output are all
-# resident at once, so peak L1 = the sequentially-packed sum of all four. Layout:
-# see src/batchnorm.c and data/datagen.py.
+# One SIMD pass without tiling: x, the scale/shift pairs and the output are all resident.
 
 import os
 import sys

@@ -3,10 +3,7 @@
 # Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
-# Standalone L1 TCDM memory model for the `rmsnorm-tiled` app.
-# Double-buffered L-tile pipeline: 2 x-slots + 2 y-slots (DMA touches one pair while the SIMD
-# core works the other), a single per-tile rms scratch (compute-local), plus resident weight +
-# constants.
+# Standalone L1 TCDM memory model for the `rmsnorm-tiled` app: one rms scratch, two x slots, two y slots.
 
 import os
 import sys

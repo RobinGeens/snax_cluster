@@ -3,9 +3,7 @@
 # Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
-# Standalone L1 TCDM memory model for the `fft-3way-L8` app.
-# Peak = weights + full_H2 + max(stages-1-4 scratch, partition-3 psum).
-# See docs/dataflow/05_fft.md "fft-3way-L8".
+# Standalone L1 TCDM memory model for the `fft-3way-L8` app. See docs/dataflow/05_fft.md "fft-3way-L8".
 
 import os
 import sys
@@ -23,8 +21,7 @@ from memory_model_base import (  # type: ignore[import]
 
 
 def _padded(x: int) -> int:
-    # Lx_padded = Lx*dInnerUnroll/seqLenUnroll (per-16-tile pad), uniform for L1/L2/L3.
-    # Needs Lx even (L2,L3 multiples of 8, L1 of 16).
+    # Every group of seqLenUnroll is padded to dInnerUnroll
     assert (x * D_INNER_UNROLL) % SEQ_LEN_UNROLL == 0, f"L axis {x} must be even"
     return x * D_INNER_UNROLL // SEQ_LEN_UNROLL
 
@@ -40,7 +37,7 @@ def build_report(params: dict) -> MemoryReport:
     assert dModel % nb_d == 0, f"dModel ({dModel}) must be divisible by nb_tiles_A ({nb_d})"
     assert L3 % l3_tile == 0, f"L3 ({L3}) must be divisible by l3_tile ({l3_tile})"
     dM = dModel // nb_d
-    # pad-m3: stages 1-2 run on a padded seqLenUnroll-tile when L3 < seqLenUnroll (see datagen).
+    # An L3 below seqLenUnroll is padded up to it before partition 3
     L3t = SEQ_LEN_UNROLL if L3 < SEQ_LEN_UNROLL else l3_tile
     Lt = L1 * L2 * L3t
 
@@ -54,7 +51,7 @@ def build_report(params: dict) -> MemoryReport:
         },
     )
 
-    # Weights: full, resident (depend on L only, broadcast over d).
+    # Weights
     len_weight1 = 2 * L1 * L1p * FP8 // 8
     len_weight2 = 2 * L2 * 2 * L2p * FP8 // 8
     len_weight3 = 2 * L3 * 2 * L3p * FP8 // 8
@@ -64,7 +61,7 @@ def build_report(params: dict) -> MemoryReport:
         [("weight1", len_weight1), ("weight2", len_weight2), ("weight3", len_weight3)],
     )
 
-    # Stages 1-4 tile-local scratch (one l3-tile at a time).
+    # Scratch of one l3-tile
     in_tile = Lt * dM * FP8 // 8
     tw1_tile = 2 * Lt * FP8 // 8
     tw2_tile = 2 * L2 * L3t * FP8 // 8
@@ -82,9 +79,9 @@ def build_report(params: dict) -> MemoryReport:
         ],
     )
 
-    # Assembled full H2 (partition-3 input): resident from stages 1-4 into partition 3.
+    # Full H2 (partition 3 input)
     full_h2 = 2 * L * dM * FP8 // 8
-    # Partition-3 psum: full BF16, overlays the dead stages-1-4 scratch (P3 = ptr_in).
+    # Partition 3 psum
     p3_full = align64(2 * L * dM * BF16 // 8)
     report.add_section("Resident across phases", [("H2_full (partition-3 input)", full_h2)])
     report.add_section("Partition 3 (overlays stages 1-4 scratch)", [("P3 (full BF16 psum)", p3_full)])
@@ -94,7 +91,7 @@ def build_report(params: dict) -> MemoryReport:
         [("partition3_out (L3)", 2 * L * dModel * BF16 // 8)],
     )
 
-    # Stages-1-4 scratch occupies [ptr_in .. ptr_H2_full); partition 3 overlays it with P3.
+    # The partition 3 psum overlays the scratch
     stages14 = (
         align64(in_tile) + align64(tw1_tile) + align64(tw2_tile)
         + slot_size_tile + hsize_tile + align64(hsize_tile)

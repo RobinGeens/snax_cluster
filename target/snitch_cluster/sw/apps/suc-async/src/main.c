@@ -3,8 +3,7 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// Isolated SUC with async tiling on BC, x, z and y. dt is kept full. See 12_suc_async.md
-// (09_async_tiling.md for the ring working principle).
+// SUC in isolation, dInner-tiled, with BC, x, z and y in async rings. See docs/dataflow/12_suc_async.md.
 
 #include "helper.c"
 #include "snax-simbacore-lib.h"
@@ -13,7 +12,7 @@ static inline void set_streamer_suc_async(uint32_t p_dt, uint32_t p_dw1, uint32_
                                           uint32_t p_BC, uint32_t p_D, uint32_t p_x, uint32_t p_z, uint32_t p_y) {
     set_streamer_csr((uint32_t)0, 0, 0, 0, 0,                                     // R0 osCore in (disabled)
                      (uint32_t)0, 0, 0, 0, 0,                                     // R1 osCore weight (disabled)
-                     p_dt, M2_R2_ss, M2_R2_tb_packed, M2_R2_ts_packed, M2_R2_en,  // R2 switchCore in (dt, PACKED)
+                     p_dt, M2_R2_ss, M2_R2_tb_packed, M2_R2_ts_packed, M2_R2_en,  // R2 switchCore in (dt)
                      p_dw1, M2_R3_ss, M2_R3_tb, M2_R3_ts, M2_R3_en,               // R3 switchCore weight 1
                      p_db, M2_R4_ss, M2_R4_tb, M2_R4_ts, M2_R4_en,                // R4 switchCore bias
                      p_dw2, M2_R5_ss, M2_R5_tb, M2_R5_ts, M2_R5_en,               // R5 switchCore weight 2
@@ -33,9 +32,7 @@ static inline void set_streamer_suc_async(uint32_t p_dt, uint32_t p_dw1, uint32_
     );
 }
 
-// L3 byte offset of the (L-tile lt, broadcast index bc) compact subtile chunk inside one dInner-tile's
-// x/z/y tensor (ConvFormat). bc decomposes col-block-major into (col-block, subtile): the chunk is
-// win_per_l_tile windows of M2_xzy_subtile_bytes at L3 stride M2_xzy_window_src_stride.
+// L3 byte offset, in the x/z/y of one dInner tile, of L-tile lt in subtile bc
 static inline uint32_t xzy_l3_offset(uint32_t lt, uint32_t bc) {
     uint32_t cb = bc / M2_xzy_subtiles_per_colblock;
     uint32_t s  = bc % M2_xzy_subtiles_per_colblock;
@@ -61,7 +58,7 @@ static inline void suc_ring_loop(uint8_t* bc_slot, const uint8_t* l3_dt_BC,  //
         if (snrt_is_dm_core()) {
             uint32_t slot = r % nb_slots;
 
-            // x/z refill: gather the future visit's subtile chunk (guarded to this dInner tile).
+            // Refill x and z, within this dInner tile
             if (r + nb_slots < visits) {
                 uint32_t off = xzy_l3_offset((r + nb_slots) % nb_l_tiles, (r + nb_slots) / nb_l_tiles);
                 snrt_dma_start_2d(x_slot + slot * M2_length_xzy_l_tile, x_l3_tile + off, sb, sb,
@@ -70,11 +67,11 @@ static inline void suc_ring_loop(uint8_t* bc_slot, const uint8_t* l3_dt_BC,  //
                                   M2_xzy_window_src_stride, wpt);
             }
 
-            // y spill: visit r's subtile chunk (just written) scatters out to y's ConvFormat slot in L3.
+            // Spill the y of visit r
             snrt_dma_start_2d(y_l3_tile + xzy_l3_offset(r % nb_l_tiles, r / nb_l_tiles),
                               y_slot + slot * M2_length_xzy_l_tile, sb, M2_xzy_window_src_stride, sb, wpt);
 
-            // BC refill: re-read whole L-tile for the future visit (cycles into the next tile too).
+            // Refill BC, at the end for the next dInner tile
             uint32_t bc_lt = (r + nb_slots) % nb_l_tiles;
             snrt_dma_start_2d(bc_slot + slot * M2_length_BC_l_tile,
                               l3_dt_BC + bc_lt * M2_BC_windows_per_l_tile * M2_dtBC_window_src_stride + M2_BC_l3_offset,
@@ -90,7 +87,7 @@ static inline void suc_ring_loop(uint8_t* bc_slot, const uint8_t* l3_dt_BC,  //
 int main() {
     int err = 0;
 
-    // L3 staging for the full y output (reserve 16 KiB first to skip putc_buffer).
+    // L3 buffer for y, behind the reserved putc_buffer region
     static uint8_t* ptr_y_l3 = NULL;
     if (snrt_global_core_idx() == 0) {
         (void)snrt_l3alloc(16 * 1024);
@@ -102,7 +99,7 @@ int main() {
     void* tcdm_base_ptr = snrt_l1_next();
 #define _ALIGN64(p) ((uint8_t*)(((uintptr_t)(p) + 63u) & ~(uintptr_t)63u))
 
-    // Shared (L-only) across all dInner tiles
+    // ---- TCDM buffers
     uint8_t* ptr_dt_packed = (uint8_t*)tcdm_base_ptr;
     uint8_t* ptr_BC_ring   = _ALIGN64(ptr_dt_packed + M2_length_dt_packed);
     uint8_t* ptr_dt_w1     = _ALIGN64(ptr_BC_ring + nb_slots * M2_length_BC_l_tile);
@@ -131,7 +128,7 @@ int main() {
         set_simbacore_csr(M27_SUC_ONLY, seqLen, dModel, M2_dInner_tile, dtRank, dModel);
     }
 
-    // Preload once: packed dt (all L windows) + first nb_slots BC L-tiles.
+    // Load the full dt and the first BC slots
     if (snrt_is_dm_core()) {
         snrt_dma_start_2d(ptr_dt_packed, M2_dt_BC, M2_dt_pack_window_bytes, M2_dt_pack_window_bytes,
                           M2_dtBC_window_src_stride, M2_dt_windows_total);
@@ -149,8 +146,7 @@ int main() {
         const uint8_t* x_l3_tile = M2_suc_x + tile * M2_length_x_tile;
         const uint8_t* z_l3_tile = M2_oscore_expected + tile * M2_length_z_tile;
 
-        // Stage I: load this tile's weights (blocking) and preload the first nb_slots x/z ring slots
-        // (subtile 0 of L-tiles 0..nb_slots-1) so R9/R10 can start immediately.
+        // Load the weights of the tile and the first x and z slots
         if (snrt_is_dm_core()) {
             snrt_dma_start_1d(ptr_dt_w1, M2_dt_weight_1 + tile * M2_length_dt_weight_1_tile,
                               M2_length_dt_weight_1_tile);
@@ -160,7 +156,7 @@ int main() {
             snrt_dma_start_1d(ptr_A, M2_suc_A + tile * M2_length_A_tile, M2_length_A_tile);
             snrt_dma_start_1d(ptr_D, M2_suc_D + tile * M2_length_D_tile, M2_length_D_tile);
             for (uint32_t s = 0; s < nb_slots; s++) {
-                uint32_t off = xzy_l3_offset(s, 0);  // visit s: L-tile s, broadcast 0 (col-block 0, subtile 0)
+                uint32_t off = xzy_l3_offset(s, 0);  // subtile 0 of L-tile s
                 snrt_dma_start_2d(ptr_x_ring + s * M2_length_xzy_l_tile, x_l3_tile + off, M2_xzy_subtile_bytes,
                                   M2_xzy_subtile_bytes, M2_xzy_window_src_stride, M2_BC_windows_per_l_tile);
                 snrt_dma_start_2d(ptr_z_ring + s * M2_length_xzy_l_tile, z_l3_tile + off, M2_xzy_subtile_bytes,
@@ -170,11 +166,11 @@ int main() {
         }
         snrt_cluster_hw_barrier();
 
-        // Stage II: kick the SUC
+        // Start the SUC
         if (snrt_global_core_idx() == 0) start_simbacore_and_streamers(M2_R10_en, 0, 0, 0);
         snrt_cluster_hw_barrier();
 
-        // Ring loop: refill BC + x + z, spill y. y is fully spilled to L3, so no separate Stage III spill.
+        // Refill BC, x and z and spill y while the SUC runs
         suc_ring_loop(ptr_BC_ring, M2_dt_BC, ptr_x_ring, x_l3_tile, ptr_z_ring, z_l3_tile, ptr_y_ring,
                       ptr_y_l3 + tile * M2_length_y_tile);
 

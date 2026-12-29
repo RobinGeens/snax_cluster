@@ -1,20 +1,6 @@
 # 2. IS-core kernels
 
-> **All pages:**
-> [README](README.md) ·
-> [1. OS-core kernels](01_oscore_kernels.md) ·
-> **2. IS-core kernels (this page)** ·
-> [3. SIMD / RMSNorm kernels](03_simd_kernels.md) ·
-> [4. Mamba main](04_mamba_main.md) ·
-> [5. FFT family](05_fft.md) ·
-> [6. EinFFT MLP](06_einfft_mlp.md) ·
-> [7. VMamba SS2D](07_vmamba.md) ·
-> [8. Performance optimization](08_performance_optimization.md) ·
-> [9. Async tiling](09_async_tiling.md) ·
-> [12. SUC async](12_suc_async.md) ·
-> [14. RMSNorm tiled](14_rmsnorm_tiled.md) ·
-> [20. Bank-conflict-free double GEMM](20_double_gemm_conflict_free.md) ·
-> [21. Conv downsample (im2col GEMM)](21_conv_downsample.md)
+> [All dataflow pages](README.md)
 
 > Byte layouts of A, B, C, D: [memory_layouts/02](../../../chisel-ssm/docs/memory_layouts/02_gemm_layouts.md).
 
@@ -66,5 +52,7 @@ for the skip-128 partition that removes it.
 output `N` axis (each tile = different output columns) and the IS-core's
 reduction `K` axis (each tile accumulates into the `CD` buffer). Non-final
 tiles run `IS_OSGEMM_NO_REQUANT`; the final tile runs `IS_OSGEMM`, applying
-the IS-core requant on the last K iteration (see "Why K, not N" above). A
-three-stage pipeline double-buffers DMA-in / compute / DMA-out.
+the IS-core requant on the last K iteration (see "Why K, not N" above). The
+[three-stage pipeline](08_performance_optimization.md#41-three-stage-pipelined-loop)
+double-buffers the tiled inputs and the OS-core output. Every port except the
+psum pair goes through the [bank swizzle](22_agu_xor_swizzle.md).

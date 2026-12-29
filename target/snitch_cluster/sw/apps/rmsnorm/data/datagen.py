@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-# Copyright 2025 dInnerUnroll Leuven.
+# Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
@@ -102,8 +102,7 @@ class DataGenerator(DataGeneratorBase):
         lengths, deltas = self._collect_lengths_and_deltas(specs)
         scalars = {**lengths, **deltas}
 
-        # This app computes rmsNorm(x) * weight without the residual add, so it checks
-        # against the residual-free golden "norm" (not "out" = norm + y, used by rmsnorm-tiled).
+        # "norm" is the output without the residual, "out" the one with it
         test_data = {**{name: "uint16_t" for name in ("x", "weight", "norm")}}
         tests = {
             "expected": L * D,

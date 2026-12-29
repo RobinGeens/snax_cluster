@@ -1,12 +1,11 @@
-// Copyright 2026 KU Leuven. memsim — the single cycle-exact accelerator engine (see cyc_engine.hpp).
+// Copyright 2026 KU Leuven. memsim — accelerator engine.
 #include "cyc_engine.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
-// Compact arbiter token-ids (0..8): the Fabric packs (id<<4)|lane in 8 bits, so real port numbers
-// 16/17 (W2/W3) would overflow and skew fairness — use small ids.
+// Port ids in the fabric tokens; (id << 4) | lane has to fit in 8 bits.
 enum { T_R0 = 0, T_R1 = 1, T_W0 = 2, T_R7 = 3, T_R10 = 4, T_W2 = 5, T_R11 = 6, T_R12 = 7, T_W3 = 8,
        T_R2 = 9, T_R3 = 10, T_R5 = 11, T_R13 = 12 };
 enum { P_R0 = 0, P_R1 = 1, P_R2 = 2, P_R3 = 3, P_R4 = 4, P_R5 = 5, P_R7 = 7, P_R10 = 10, P_R11 = 11,
@@ -17,21 +16,16 @@ static long word_off(const int32_t ts[4], const int ti[4]) {
     return (long)(off / 8);
 }
 
-// Snapshot the end-of-cycle FIFO fullness of every port active in THIS invocation (readers R0..R13 =
-// 0..13, writers W0..W3 = 14..17). -1 marks a port absent from this invocation so the plot leaves a
-// gap there. Only the ports actually wired into step()/step_p1() are filled — matching their gating —
-// so a streamer left configured from a prior tile doesn't leak a stale line.
+// Append the FIFO occupancy of every port that takes part in this launch; -1 for the others.
 void AccelEngine::sample_fifo() {
     if (!rec_fifo) return;
     std::array<int16_t, 18> row;
     row.fill(-1);
     auto setR = [&](int port, const CycReader& r) { row[port] = (int16_t)r.fifo_occ; };
-    // Writer fifo_occ is now bounded by the physical depth (the producer back-pressures when full), so
-    // the raw value is the true number of elements in the FIFO; pinned at depth = output-bound.
     auto setW = [&](int port, const CycWriter& w) { row[port] = (int16_t)w.fifo_occ; };
-    if (kind_ == 1) {  // P2: osCore -> SUC -> isCore
+    if (kind_ == 1) {  // with the SUC
         if (en_os_) { setR(P_R0, r0_); setR(P_R1, r1_); setW(P_W0, w0_); }
-        // R7 dt_BC is hand-stepped (per-lane), not a CycReader: its data-FIFO holds min(landed)-consumed.
+        // R7 is not a CycReader
         if (have_bc_ || consumed7_ > 0 || landed_[0] > 0) {
             long m = landed_[0];
             for (int l = 1; l < NCH7; l++) if (landed_[l] < m) m = landed_[l];
@@ -40,14 +34,14 @@ void AccelEngine::sample_fifo() {
         setR(P_R10, r10_); setW(P_W2, w2_);
         if (sw_en_) { setR(P_R2, r2sw_); setR(P_R3, r3sw_); if (p_[P_R5].enabled) setR(P_R5, r5sw_); }
         if (en_isc_) { setR(P_R11, r11_); setR(P_R12, r12_); if (r13_en_) setR(P_R13, r13_); setW(P_W3, w3_); }
-    } else if (kind_ == 3) {  // osgemm: standalone osCore array
+    } else if (kind_ == 3) {  // osCore only
         setR(P_R0, r0_); setR(P_R1, r1_); setW(P_W0, w0_);
-    } else if (kind_ == 4) {  // isgemm: standalone isCore array (output drain only)
+    } else if (kind_ == 4) {  // isCore only
         setW(P_W3, w3_);
-    } else if (kind_ == 5) {  // SIMD: any enabled reader/writer ports
+    } else if (kind_ == 5) {  // SIMD
         for (int p = 0; p < 14; p++) if (simd_r_en_[p]) setR(p, rd_[p]);
         for (int p = 14; p < 18; p++) if (simd_w_en_[p - 14]) setW(p, wr_[p - 14]);
-    } else if (kind_ == 2) {  // P1 / IS_OSGEMM: osCore -> conv -> isCore
+    } else if (kind_ == 2) {  // PHASE1 / IS_OSGEMM
         setR(P_R0, r0_); setR(P_R1, r1_);
         if (w0p1_en_) setW(P_W0, w0_);
         if (w1_en_) setW(P_W1, w1_);
@@ -93,15 +87,15 @@ void AccelEngine::configure(const Agu* ports, const SimbacoreCfg& cfg, long r10_
     const long Mu = 16, Nu = 24;
     M_i_ = seqLen_ / Mu; osN_ = (dInner_ >= Nu) ? dInner_ / Nu : 0;
     running_ = false; kind_ = 0; is_simd_ = false;
-    if (!en_os_ && !en_suc_ && !en_isc_) { configure_simd(); return; }  // SIMD: no GEMM subcore (kind_=5)
+    if (!en_os_ && !en_suc_ && !en_isc_) { configure_simd(); return; }  // SIMD
     if (M_i_ <= 0 || osN_ <= 0) return;
-    if (!en_suc_) {                                  // P1 / IS_OSGEMM (osCore -> conv -> isCore)
+    if (!en_suc_) {                                  // without the SUC
         if (en_os_ && en_isc_) configure_p1();
-        else if (en_os_) configure_os();             // osgemm: standalone osCore (kind_=3)
-        else if (en_isc_) configure_is();            // isgemm: standalone isCore (kind_=4)
+        else if (en_os_) configure_os();
+        else if (en_isc_) configure_is();
         return;
     }
-    kind_ = 1;                                       // P2 (osCore -> SUC -> isCore)
+    kind_ = 1;                                       // with the SUC
 
     K_os_ = dModel_; K_is_ = osN_; iters_ = (long)seqLen_ * dInner_;
     n_tiles_os_ = M_i_ * osN_; n_tiles_is_ = M_i_ * dFinal_;
@@ -110,15 +104,10 @@ void AccelEngine::configure(const Agu* ports, const SimbacoreCfg& cfg, long r10_
     r1_.configure(p_[P_R1], 4, 1, snax_streamer_depth(P_R1), T_R1);
     w0_.configure(p_[P_W0], 1, 1, T_W0); w0_.depth = snax_streamer_depth(P_W0);
     wbpt_os_ = w0_.total_beats() / std::max(1L, n_tiles_os_); if (wbpt_os_ < 1) wbpt_os_ = 1;
-    // osCore disabled (SUC-only): z is preloaded, so every z word is already "written" (no hazard).
+    // Without the osCore, z is already in TCDM.
     Wz_ = w0_.total_beats(); zwr_.assign(Wz_ + 1, en_os_ ? 0 : 1);
 
-    r7_fifo_d_ = snax_streamer_depth(P_R7);  // R7 addr FIFO (outstanding) = fifo_depth[7]
-    // RTL read-ahead = responser+dataBuffer = 2x, but modelling it as a FREE 8 over-hides the dt_BC
-    // 2-bank conflict (R7 pre-fills during the long osc_lead) AND triggers a big osCore-speedup cross-
-    // coupling artifact (-108k/P2). The faithful fix is read-ahead 8 BOUNDED by switchCore dt_BC
-    // production (R7 can't read what switchCore hasn't written) — until that's modelled, use 4 (closer:
-    // suc_span +6% & isCore tail preserved, vs free-8's -8% & broken tail).
+    r7_fifo_d_ = snax_streamer_depth(P_R7);
     r7_data_d_ = r7_fifo_d_;                 // TODO: = 2*r7_fifo_d_ once R7 reads are gated on sw_dt_
     for (int i = 0; i < 4; i++) { r7ts_[i] = p_[P_R7].t_stride[i]; r7eb_[i] = p_[P_R7].t_bound[i] ? p_[P_R7].t_bound[i] : 1; }
     if (p_[P_R7].t_stride[0] == 0 && p_[P_R7].t_bound[0] > 1) r7eb_[0] = 1;
@@ -128,7 +117,7 @@ void AccelEngine::configure(const Agu* ports, const SimbacoreCfg& cfg, long r10_
     w2_.configure(p_[P_W2], 1, 1, T_W2); w2_.depth = snax_streamer_depth(P_W2);
     out_su_ = y_in_word_ = 0; Wy_ = w2_.total_beats(); ywr_.assign(Wy_ + 1, 0);
 
-    sw_cyc_ = sw_cyc;  // computed by the caller (has dtRankUnroll); matches run_invocation's sw_cyc
+    sw_cyc_ = sw_cyc;
     sw_en_ = (sw_cyc_ > 0) && p_[P_R2].enabled;
     if (sw_en_) {
         r2sw_.configure(p_[P_R2], 1, 1, snax_streamer_depth(P_R2), T_R2);
@@ -139,9 +128,9 @@ void AccelEngine::configure(const Agu* ports, const SimbacoreCfg& cfg, long r10_
 
     r11_.configure(p_[P_R11], 1, 1, snax_streamer_depth(P_R11), T_R11);
     r12_.configure(p_[P_R12], 4, 1, snax_streamer_depth(P_R12), T_R12);
-    r13_en_ = p_[P_R13].enabled;  // isCore psum read-back — real TCDM contention
+    r13_en_ = p_[P_R13].enabled;  // psum
     if (r13_en_) r13_.configure(p_[P_R13], 4, 1, snax_streamer_depth(P_R13), T_R13);
-    // SUC-only hidden-state carry: in_state via R13, out_state via W3, concurrent with the scan.
+    // SUC state carry
     suc_state_ld_ = !en_isc_ && ((cfg.mode >> 1) & 1) && r13_en_;
     suc_state_sv_ = !en_isc_ && (cfg.mode & 1) && p_[P_W3].enabled;
     w3_.configure(p_[P_W3], 4, suc_state_sv_ ? 2 : 1, T_W3); w3_.depth = snax_streamer_depth(P_W3);
@@ -150,7 +139,7 @@ void AccelEngine::configure(const Agu* ports, const SimbacoreCfg& cfg, long r10_
     w3st_tot_ = w3_.total_beats();
     wbpt_is_ = w3_.total_beats() / std::max(1L, n_tiles_is_); if (wbpt_is_ < 1) wbpt_is_ = 1;
     as_os_ = tiles_os_ = as_is_ = tiles_is_ = 0; os_owed_ = is_owed_ = 0;
-    serDesA_ = (long)Mu * 24 / 8; isc_aload_ = serDesA_; isc_since_a_ = 0;  // isCore A=y s2p fill (48 beats)
+    serDesA_ = (long)Mu * 24 / 8; isc_aload_ = serDesA_; isc_since_a_ = 0;  // Mu x 24 values of y in FP8, 8 B per beat
 
     if (std::getenv("MEMSIM_ENGDBG")) {
         auto sb = [](uint64_t b) { return (int)((b >> 6) & 3); };
@@ -171,8 +160,6 @@ void AccelEngine::configure(const Agu* ports, const SimbacoreCfg& cfg, long r10_
     cap_ = (uint64_t)(n_tiles_os_ * K_os_ + iters_ + n_tiles_is_ * K_is_) * 8 + 500000;
     suc_started_ = isc_started_ = false;
     cyc_ = 0; g_r10_ = g_r11_ = g_iscore_ = 0;
-    // Reset all per-invocation state so a new tile starts clean (else the previous tile's release
-    // latches / result / DMA queue leak in -> the consumer fires from cycle 0 and reads garbage).
     rel_r10_ = rel_r11_ = false;
     res_ = EngineResult{};
     dma_.clear();
@@ -180,19 +167,15 @@ void AccelEngine::configure(const Agu* ports, const SimbacoreCfg& cfg, long r10_
     running_ = true;
 }
 
-// P1 / IS_OSGEMM: osCore (R0,R1 -> array -> W1 + on-chip stream) -> switchCore conv (R3,R4) ->
-// isCore (R12,R13 -> array -> W3). The conv/isCore stream ON-CHIP; only the input/output buffers
-// touch TCDM. All stages step on the one shared fabric, so the pipeline fill/drain + DMA contention
-// emerge. Ported from cyc_phase1.
+// kind_ 2, PHASE1: osCore -> convolution -> isCore, streamed on-chip. IS_OSGEMM: two independent GEMMs.
 void AccelEngine::configure_p1() {
     kind_ = 2; has_conv_ = (sw_mode_ == 1);
-    const long Mu = 16, Nu = 24;
-    K_os_ = dModel_; K_is_ = osN_; iters_ = (long)seqLen_ * dInner_;  // iters_ = P (on-chip elements)
+    K_os_ = dModel_; K_is_ = osN_; iters_ = (long)seqLen_ * dInner_;  // iters_ = on-chip elements
     n_tiles_os_ = M_i_ * osN_; n_tiles_is_ = M_i_ * dFinal_;
     if (dFinal_ <= 0) { running_ = false; return; }
     r0_.configure(p_[P_R0], 2, 1, snax_streamer_depth(P_R0), T_R0);
     r1_.configure(p_[P_R1], 4, 1, snax_streamer_depth(P_R1), T_R1);
-    // osCore output writer: W0 when the osCore spills z to TCDM (IS_OSGEMM), else W1 (on-chip-style).
+    // The osCore writes through W0 (IS_OSGEMM) or W1.
     w0p1_en_ = p_[P_W0].enabled;
     w1_en_ = p_[P_W1].enabled;
     if (w0p1_en_) { w0_.configure(p_[P_W0], 1, 1, T_W0); w0_.depth = snax_streamer_depth(P_W0); }
@@ -203,11 +186,9 @@ void AccelEngine::configure_p1() {
     if (p1sw_en_) { r3c_.configure(p_[P_R3], 1, 1, snax_streamer_depth(P_R3), T_R3);
                     r4c_.configure(p_[P_R4], 1, 1, snax_streamer_depth(P_R4), T_R5); }
     r12_.configure(p_[P_R12], 4, 1, snax_streamer_depth(P_R12), T_R12);
-    r11p1_en_ = p_[P_R11].enabled;  // IS_OSGEMM isCore A
+    r11p1_en_ = p_[P_R11].enabled;  // IS_OSGEMM
     if (r11p1_en_) r11_.configure(p_[P_R11], 1, 1, snax_streamer_depth(P_R11), T_R11);
     r13_en_ = p_[P_R13].enabled;
-    // isCore psum read-back: a 4-lane reader (Mu=16 BF16 = 32 B = 4 banks), same as the P2 path and the
-    // RTL (vsim TCDM ports 23-26). Was nch=1 -> under-modelled the dominant psum-RMW contention ~4x.
     if (r13_en_) r13_.configure(p_[P_R13], 4, 1, snax_streamer_depth(P_R13), T_R13);
     w3_.configure(p_[P_W3], 4, 1, T_W3);
     w3_.depth = snax_streamer_depth(P_W3);
@@ -231,9 +212,7 @@ bool AccelEngine::step_p1() {
     if (r11p1_en_) { r11_.land_reads(); if (r11_.done) r11_.reset(); }
     if (r13_en_) { r13_.land_reads(); if (r13_.done) r13_.reset(); }
 
-    // osCore output back-pressure on its active TCDM writer (W0 spill or W1). With no writer the osCore
-    // output streams purely on-chip (paced by osc_elem_), so there's no FIFO to bound. Drip 1/cycle and
-    // hold a tile until its predecessor has drained, exactly as in P2 -> the writer FIFO stays <= depth.
+    // Push one output group per cycle; a tile only retires once the previous one has entered the FIFO.
     CycWriter* osw = w0p1_en_ ? &w0_ : (w1_en_ ? &w1_ : nullptr);
     if (osw && os_owed_ > 0 && osw->fifo_occ < osw->depth) { osw->push(1); os_owed_--; }
     if (tiles_os_ < n_tiles_os_ && r0_.fifo_occ > 0 && r1_.fifo_occ > 0
@@ -251,11 +230,9 @@ bool AccelEngine::step_p1() {
             sw_elem_ += convUnroll;
         }
     } else sw_elem_ = osc_elem_;
-    // isCore output W3: drip 1/cycle, hold a tile until its predecessor has drained (Array.scala:200
-    // output-FIFO back-pressure) -> a full W3 stalls the isCore and W3 stays <= depth.
+    // Same back-pressure on W3.
     if (is_owed_ > 0 && w3_.fifo_occ < w3_.depth) { w3_.push(1); is_owed_--; }
-    // IS_OSGEMM (R11 enabled): the isCore GEMM is INDEPENDENT of the osCore one — its A comes from
-    // TCDM via R11 (which then gates the array like any operand), not from the osCore stream.
+    // In PHASE1 the isCore cannot run ahead of the on-chip stream.
     bool stream_ahead = r11p1_en_ || (long double)as_is_ * iters_ <= (long double)sw_elem_ * n_tiles_is_ * K_is_;
     if (tiles_is_ < n_tiles_is_ && stream_ahead && r12_.fifo_occ > 0 && (!r13_en_ || r13_.fifo_occ > 0)
         && (!r11p1_en_ || r11_.fifo_occ > 0)
@@ -283,10 +260,7 @@ bool AccelEngine::step_p1() {
     return running_;
 }
 
-// kind_=3: standalone osCore GEMM (osgemm). R0,R1 -> array(K=dModel) -> W0, stepped on the one shared
-// fabric with the live DMA beat engine, so the async oscore-in ring's refill DMA contends by arbitration
-// (replaces cyc_gemm + its scalar dma_cycles). GEMM readers are residue-pinned (conflict-free), so the
-// only cross effect is DMA superbank preemption.
+// kind_ 3: osCore only.
 void AccelEngine::configure_os() {
     kind_ = 3;
     K_os_ = dModel_;
@@ -310,7 +284,7 @@ bool AccelEngine::step_os() {
     cyc_++;
     r0_.land_reads(); if (r0_.done) r0_.reset();
     r1_.land_reads(); if (r1_.done) r1_.reset();
-    // Drip one output group per cycle into W0's FIFO (backpressure: a full W0 stalls the array).
+    // Output back-pressure, as in step_p1().
     if (os_owed_ > 0 && w0_.fifo_occ < w0_.depth) { w0_.push(1); os_owed_--; }
     if (tiles_os_ < n_tiles_os_ && r0_.fifo_occ > 0 && r1_.fifo_occ > 0
         && ((as_os_ + 1) % K_os_ != 0 || os_owed_ == 0)) {
@@ -330,9 +304,7 @@ bool AccelEngine::step_os() {
     return running_;
 }
 
-// kind_=4: standalone isCore GEMM (isgemm). Input readers are conflict-free (gran>=lanes), so the array
-// is fed at 1/cycle; only the W3 output drain (and any concurrent psum-ring DMA on W3's superbank) is
-// stepped on the shared fabric. n_out_tiles = M_i*dFinal, K_i = osN. (Mirrors cyc_gemm's 0-reader path.)
+// kind_ 4: isCore only. The input ports are not stepped.
 void AccelEngine::configure_is() {
     kind_ = 4;
     K_is_ = osN_;
@@ -366,11 +338,7 @@ bool AccelEngine::step_is() {
     return running_;
 }
 
-// kind_=5: SIMD pass (SimdCore). The enabled reader ports feed the core and the enabled writer ports
-// drain it, all on the one shared fabric with the live DMA beat engine so strided-gather bank conflicts
-// AND any concurrent ring DMA emerge (replaces cyc_simd + its scalar dma_cycles). Readers/writers run to
-// their own beat totals; the pass ends when all have completed. perf counter stays 0 (SIMD is outside the
-// MambaCore counter) — set by advance_to.
+// kind_ 5: SIMD. Every enabled port moves its own number of beats; the launch ends with the last one.
 static const int PORT_NCH_SIMD[18] = {2, 4, 1, 1, 1, 1, 1, 4, 1, 1, 1, 1, 4, 4, 1, 1, 1, 4};
 void AccelEngine::configure_simd() {
     kind_ = 5; is_simd_ = true;
@@ -399,12 +367,12 @@ bool AccelEngine::step_simd() {
     if (!running_) return false;
     if (cyc_ >= cap_) { running_ = false; res_.busy = cyc_; return false; }
     cyc_++;
-    for (int p = 0; p < 14; p++) {                                   // core consumes one beat per reader
+    for (int p = 0; p < 14; p++) {                                   // one beat per reader
         if (!simd_r_en_[p]) continue;
         rd_[p].land_reads();
         if (simd_r_pops_[p] < simd_r_beats_[p] && rd_[p].fifo_occ > 0) { rd_[p].pop(); simd_r_pops_[p]++; }
     }
-    for (int p = 14; p < 18; p++) {                                  // core produces into each writer FIFO
+    for (int p = 14; p < 18; p++) {                                  // one beat per writer
         if (!simd_w_en_[p - 14]) continue;
         CycWriter& wp = wr_[p - 14];
         if (wp.written + wp.fifo_occ < wp.total_beats() && wp.fifo_occ < wp.depth) wp.push(1);
@@ -438,7 +406,7 @@ bool AccelEngine::step() {
                      out_su_, tiles_is_, w3_.written, w3_.total_beats(),
                      (int)(rel_r10_ || g_r10_ >= r10_cnt_), (int)(rel_r11_ || g_r11_ >= r11_cnt_));
 
-    // ---- land last cycle's granted reads ----
+    // ---- land the reads granted in the previous cycle ----
     if (en_os_) { r0_.land_reads(); if (r0_.done) r0_.reset();
                   r1_.land_reads(); if (r1_.done) r1_.reset(); }
     for (int l = 0; l < NCH7; l++) { landed_[l] += pend7_[l]; pend7_[l] = 0; }
@@ -450,20 +418,17 @@ bool AccelEngine::step() {
     }
     if (en_isc_) { r11_.land_reads(); if (r11_.done) r11_.reset();
                    r12_.land_reads(); if (r12_.done) r12_.reset();
-                   if (r13_en_) r13_.land_reads(); }  // psum read-back is single-pass (no reset)
-    if (suc_state_ld_) r13_.land_reads();             // state-carry in_state stream
+                   if (r13_en_) r13_.land_reads(); }  // psum: single pass, no reset
+    if (suc_state_ld_) r13_.land_reads();
 
-    // osCore disabled => z preloaded, release the SUC at once; isCore disabled => stays parked.
+    // Without the osCore the SUC starts at once.
     bool suc_rel = !en_os_ || rel_r10_ || (g_r10_ >= r10_cnt_);
     bool isc_rel = en_isc_ && (rel_r11_ || (g_r11_ >= r11_cnt_));
     if (suc_rel && !suc_started_) { res_.suc_start = cyc_; suc_started_ = true; }
     if (isc_rel && !isc_started_) { res_.isc_start = cyc_; isc_started_ = true; }
 
-    // ---- control: array/scan steps that pop inputs + push outputs ----
-    // osCore output W0: drip one group per cycle into the FIFO while it has room (the writer commits one
-    // per cycle), and don't retire a tile until its predecessor's output has fully entered the FIFO (the
-    // array's output registers hold at most one tile). A full W0 thus stalls the array -> R0/R1, so the
-    // FIFO never exceeds its depth and write-side contention back-pressures the core, as in the RTL.
+    // ---- cores: pop inputs, push outputs ----
+    // osCore, with the output back-pressure of step_p1()
     if (en_os_ && os_owed_ > 0 && w0_.fifo_occ < w0_.depth) { w0_.push(1); os_owed_--; }
     if (en_os_ && tiles_os_ < n_tiles_os_ && r0_.fifo_occ > 0 && r1_.fifo_occ > 0
         && ((as_os_ + 1) % K_os_ != 0 || os_owed_ == 0)) {
@@ -500,43 +465,29 @@ bool AccelEngine::step() {
         if ((out_su_ % 8) == 0) r10_.pop();
         if (++k7_ == delaySU) { k7_ = 0; have_bc_ = false; }
     }
-    // State carry: consume/produce state groups in proportion to scan progress (R13 one group
-    // ahead, W3 trailing), so the state traffic contends with R7/R10/W2 as in the RTL. The RTL
-    // hides most of the state streaming under the scan; the residual serial exposure at small
-    // L_tile (SUC C/D) is NOT modelled -> those rows sit ~-11% and are offset-calibrated.
+    // State carry: move the state in proportion to the progress of the scan, R13 one group ahead.
     if (suc_state_ld_ && r13_.fifo_occ > 0 && iters_ > 0
         && (long double)r13_pop_ * iters_ <= (long double)out_su_ * r13_tot_ + iters_)
         { r13_.pop(); r13_pop_++; }
     if (suc_state_sv_ && w3_push_ < w3st_tot_ && iters_ > 0
         && ((long double)w3_push_ + 1) * iters_ <= (long double)out_su_ * w3st_tot_)
         { w3_.push(1); w3_push_++; }
-    // isCore output W3: same physical back-pressure as W0 (drip 1/cycle, hold a tile until its
-    // predecessor has drained out of the array's output registers; a full W3 stalls the isCore).
+    // isCore, same back-pressure on W3
     if (is_owed_ > 0 && w3_.fifo_occ < w3_.depth) { w3_.push(1); is_owed_--; }
-    // isCore input-stationary K_M_N: each (k,m) A=y tile is serial-loaded over serDesA_ beats with the
-    // array IDLE (s2p fill), then reused for dFinal compute steps each reading B (R12) + psum (R13 RMW).
-    // The s2p idle is the VersaCore latency the array genuinely stalls on (address advances every
-    // serDesA_+dFinal cyc) -> isCore trails the SUC by what the dataflow dictates.
     if (isc_rel && tiles_is_ < n_tiles_is_) {
-        if (isc_aload_ > 0) {                                // A=y s2p fill: array idle this cycle
+        if (isc_aload_ > 0) {                                // loading a tile of y
             isc_aload_--;
         } else if (r11_.fifo_occ > 0 && r12_.fifo_occ > 0 && ((as_is_ + 1) % K_is_ != 0 || is_owed_ == 0)) {
-            // NOTE: a per-array-step `as_is_ < out_su_` gate (isCore downstream of SUC) was tried and
-            // REVERTED — it forces 1:1 lockstep, adding sustained fabric contention that wrongly inflates
-            // suc_span (22,034->24,561 vs verified-correct vsim 21,962). The correct isc_tail (~1,324)
-            // needs a PER-A-TILE production gate (burst produced backlog, only the last A-tile waits past
-            // suc_end), accounting for the K_M_N (k-outer) vs y-production (seq-major) transpose.
             r11_.pop(); r12_.pop();
-            if (r13_en_ && r13_.fifo_occ > 0) r13_.pop();    // psum read-back, paced to array (never gates)
+            if (r13_en_ && r13_.fifo_occ > 0) r13_.pop();    // psum, does not stall the array
             if (++as_is_ % K_is_ == 0) { tiles_is_++; is_owed_ += wbpt_is_; g_iscore_++; }
-            if (++isc_since_a_ == (long)dFinal_) { isc_since_a_ = 0; isc_aload_ = serDesA_; }  // next A-tile s2p
+            if (++isc_since_a_ == (long)dFinal_) { isc_since_a_ = 0; isc_aload_ = serDesA_; }  // next tile of y
         }
     }
 
     if (res_.osc_end == 0 && tiles_os_ == n_tiles_os_ && w0_.written >= Wz_) res_.osc_end = cyc_;
     if (res_.suc_end == 0 && out_su_ >= iters_) res_.suc_end = cyc_;
-    // isCore present => end when W3 drains; SUC-only (isCore disabled) => end when the SUC's W2 drains
-    // (and, with state save, the W3 out_state stream too).
+    // Done when the last writer has drained: W3 of the isCore, or W2 (and W3 for the state) without it.
     bool fin = en_isc_ ? (tiles_is_ == n_tiles_is_ && w3_.written >= w3_.total_beats())
                        : (out_su_ >= iters_ && w2_.written >= w2_.total_beats()
                           && (!suc_state_sv_ || w3_.written >= w3st_tot_));
@@ -549,7 +500,7 @@ bool AccelEngine::step() {
         return false;
     }
 
-    // ---- propose ALL active ports to the ONE shared fabric (DMA beat engine stepped in-loop) ----
+    // ---- all active ports and the DMA on the fabric ----
     fabric_.begin_cycle(dma_.step(cyc_));
     if (en_os_) { r0_.propose(fabric_); r1_.propose(fabric_); w0_.propose(fabric_); }
     for (int l = 0; l < NCH7; l++)

@@ -1,4 +1,4 @@
-// Copyright 2026 KU Leuven. memsim — RV32IMA(+FP-as-int) interpreter.
+// Copyright 2026 KU Leuven. memsim — RV32IMA(+FP) interpreter. FP registers only hold raw bits.
 #include "interp.hpp"
 
 #include <cstdio>
@@ -13,7 +13,7 @@ inline int32_t sext(uint32_t v, int bits) {
     return (int32_t)((v ^ m) - m);
 }
 
-// ---- CSR access. Returns true if this was a RO read of world/poll state. ----
+// ---- CSR access. Returns true for a read of model state, i.e. a poll. ----
 bool csr_read(Machine& m, Hart& h, uint32_t csr, uint32_t& out) {
     switch (csr) {
         case CSR_MHARTID:        out = (uint32_t)h.id; return false;
@@ -26,14 +26,14 @@ bool csr_read(Machine& m, Hart& h, uint32_t csr, uint32_t& out) {
         case CSR_CORE_INFO:      out = (m.core_num << 16) | (uint32_t)h.id; return false;
         default: break;
     }
-    // SNAX streamer/SimbaCore CSR window routes to the timing world.
+    // SNAX CSRs
     if (csr >= SNAX_STREAMER_CFG_LO && csr <= SNAX_ISCORE_TILE_CNT) {
         m.world->advance_to(h.cycle);
         bool is_poll = false;
         out = m.world->snax_read(csr, h.cycle, is_poll);
         return is_poll;
     }
-    // Generic backing store (other M/S CSRs).
+    // all other CSRs
     auto it = h.csr.find(csr);
     out = it == h.csr.end() ? 0 : it->second;
     return false;
@@ -47,19 +47,16 @@ void csr_write(Machine& m, Hart& h, uint32_t csr, uint32_t val) {
     h.csr[csr] = val;
 }
 
-// Does this instruction read `reg` as a GPR source operand? Used by the load-use /
-// mul-div scoreboard to charge a consumer stall (Snitch single-issue, snitch.sv:455-475).
-// LUI/AUIPC/JAL have no GPR source; CSR-immediate forms (f3&4) don't read rs1; fence/ecall
-// read none. R-type/branch/store/AMO read rs1+rs2; the rest read rs1.
+// Whether the instruction reads `reg`.
 static bool reads_reg(uint32_t op, uint32_t f3, uint32_t reg, uint32_t rs1, uint32_t rs2) {
     if (!reg) return false;
     bool r1 = false, r2 = false;
     switch (op) {
-        case 0x37: case 0x17: case 0x6f: case 0x0f: break;       // LUI/AUIPC/JAL/FENCE: none
+        case 0x37: case 0x17: case 0x6f: case 0x0f: break;       // LUI/AUIPC/JAL/FENCE
         case 0x67: case 0x03: case 0x07: case 0x13: r1 = true; break;  // JALR/LOAD/LOAD-FP/OP-IMM
         case 0x63: case 0x23: case 0x27: case 0x33: case 0x2f:   // BR/STORE/STORE-FP/OP/AMO
             r1 = true; r2 = true; break;
-        case 0x73: r1 = (f3 == 1 || f3 == 2 || f3 == 3); break;  // CSRRW/S/C read rs1
+        case 0x73: r1 = (f3 == 1 || f3 == 2 || f3 == 3); break;  // CSRRW/S/C
         default: r1 = true; r2 = true; break;
     }
     return (r1 && rs1 == reg) || (r2 && rs2 == reg);
@@ -71,7 +68,7 @@ Step interp_step(Machine& m, Hart& h, DmaStage& dma) {
     uint32_t pc = h.pc;
     uint32_t insn = m.mem.ld32(pc);
     uint32_t next = pc + 4;
-    h.cycle += 1;  // base scalar latency; refined by the world later
+    h.cycle += 1;  // one cycle; stalls are added below
 
     uint32_t op = insn & 0x7f;
     uint32_t rd = (insn >> 7) & 0x1f;
@@ -81,9 +78,7 @@ Step interp_step(Machine& m, Hart& h, DmaStage& dma) {
     uint32_t f7 = (insn >> 25) & 0x7f;
     uint32_t a = h.x[rs1], b = h.x[rs2];
 
-    // Load-use / mul-div consumer stall: if this instruction reads a register whose
-    // load/MUL/DIV result is still in flight, advance to when it lands (snitch.sv scoreboard).
-    // Independent instructions don't match -> stay 1 cc. Timing-only (value already correct).
+    // Wait for a source register that is still in flight.
     if (h.pend_reg && reads_reg(op, f3, h.pend_reg, rs1, rs2)) {
         if (h.pend_ready > h.cycle) h.cycle = h.pend_ready;
         h.pend_reg = 0;
@@ -137,7 +132,7 @@ Step interp_step(Machine& m, Hart& h, DmaStage& dma) {
                 case 5: v = m.mem.ld16(addr); break;                   // LHU
             }
             h.set(rd, v);
-            if (rd) { h.pend_reg = rd; h.pend_ready = h.cycle + LOAD_USE_STALL; }  // load-use producer
+            if (rd) { h.pend_reg = rd; h.pend_ready = h.cycle + LOAD_USE_STALL; }
             break;
         }
         case 0x23: {                                                 // STORE
@@ -183,7 +178,6 @@ Step interp_step(Machine& m, Hart& h, DmaStage& dma) {
                     case 6: h.set(rd, sb == 0 ? a : (uint32_t)(sa == INT32_MIN && sb == -1 ? 0 : sa % sb)); break; // REM
                     case 7: h.set(rd, b == 0 ? a : a % b); break;                     // REMU
                 }
-                // MUL/DIV offloaded to the shared muldiv -> consumer of rd stalls (snitch.sv:1086)
                 if (rd) { h.pend_reg = rd; h.pend_ready = h.cycle + (f3 < 4 ? MUL_STALL : DIV_STALL); }
             } else {
                 uint32_t sh = b & 0x1f;
@@ -214,7 +208,7 @@ Step interp_step(Machine& m, Hart& h, DmaStage& dma) {
                 case 0x04: res = old ^ b; break;                    // amoxor.w
                 case 0x08: res = old | b; break;                    // amoor.w
                 case 0x0c: res = old & b; break;                    // amoand.w
-                case 0x10: res = (int32_t)old < (int32_t)b ? b : old; break; // amomin.w (note: min)
+                case 0x10: res = (int32_t)old < (int32_t)b ? b : old; break; // amomin.w
                 case 0x14: res = (int32_t)old > (int32_t)b ? b : old; break; // amomax.w
                 case 0x18: res = old < b ? b : old; break;          // amominu.w
                 case 0x1c: res = old > b ? b : old; break;          // amomaxu.w
@@ -232,7 +226,7 @@ Step interp_step(Machine& m, Hart& h, DmaStage& dma) {
                 uint32_t fn = insn >> 20;
                 if (fn == 0x105) { result = Step::Wfi; break; }      // wfi
                 if (fn == 0x302) { /* mret */ break; }
-                // ecall/ebreak: ignore (not used by these apps)
+                // ecall/ebreak: ignored
                 break;
             }
             // CSR ops
@@ -251,12 +245,11 @@ Step interp_step(Machine& m, Hart& h, DmaStage& dma) {
                 case 2: neu = old | src; break;                     // CSRRS(I)
                 case 3: neu = old & ~src; break;                    // CSRRC(I)
             }
-            if (!(((f3 & 3) != 1) && rs1 == 0)) {                   // skip write if RS1=x0 for set/clr
+            if (!(((f3 & 3) != 1) && rs1 == 0)) {                   // set/clear with rs1 = x0 does not write
                 csr_write(m, h, csr, neu);
                 if (csr >= SNAX_STREAMER_CFG_LO && csr <= SNAX_ISCORE_TILE_CNT &&
                     m.world->snax_write_serializes(csr, h.cycle))
-                    h.cycle += SNAX_CSR_WRITE_COST;                 // offload latency, unless
-                                                                    // overlapped (snax_write_serializes)
+                    h.cycle += SNAX_CSR_WRITE_COST;
             }
             h.set(rd, old);
             if (isPoll) result = Step::PollRead;
@@ -277,9 +270,8 @@ Step interp_step(Machine& m, Hart& h, DmaStage& dma) {
             break;
         }
         case 0x53: {                                                // OP-FP
-            // Only fcvt.d.w / fcvt.s.w are implemented (sufficient for crt0); the
-            // datapath model reinterprets FP bytes as integer, so other OP-FP -> 0.
-            if (f7 == 0x69 || f7 == 0x68)                           // fcvt.d.w / fcvt.s.w
+            // Only fcvt.d.w and fcvt.s.w, which crt0 needs; all others return 0.
+            if (f7 == 0x69 || f7 == 0x68)
                 h.f[rd] = (uint64_t)(int64_t)(int32_t)a;
             else
                 h.f[rd] = 0;
@@ -304,14 +296,14 @@ Step interp_step(Machine& m, Hart& h, DmaStage& dma) {
                     d.hart = h.id;
                     uint32_t txid = m.world->dma_submit(d, h.cycle);
                     h.set(rd, txid);
-                    dma.repeat = 1;  // reset like fresh config
+                    dma.repeat = 1;
                     break;
                 }
                 case 0x04: {  // dmstati rd, imm(rs2 field)
                     uint32_t v = 0;
                     if (rs2 == 0) v = m.world->dma_completed_id(h.cycle);
                     else if (rs2 == 2) v = m.world->dma_busy(h.cycle);
-                    // rs2==1/3: tracking markers, rd is x0 -> no-op
+                    // rs2 = 1 and 3 are markers without a result
                     h.set(rd, v);
                     if (rd != 0) result = Step::PollRead;
                     break;
@@ -326,7 +318,7 @@ Step interp_step(Machine& m, Hart& h, DmaStage& dma) {
     }
 
     h.pc = next;
-    // backward-branch / poll bookkeeping (used by the scheduler for wait loops)
+    // count the spins of a poll loop for the scheduler
     if (result == Step::PollRead && next <= pc) {
         if (h.last_backjump_pc == next) h.poll_spins++;
         else { h.last_backjump_pc = next; h.poll_spins = 1; }

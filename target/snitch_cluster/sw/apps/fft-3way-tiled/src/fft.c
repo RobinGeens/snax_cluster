@@ -3,15 +3,14 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// Tiled 3-way partitioned EinFFT (L = L1*L2*L3), outer dModel-tile + inner l3-tile loop.
-// See docs/dataflow/05_fft.md "fft-3way-tiled".
+// Tiled 3-way partitioned FFT. See docs/dataflow/05_fft.md "fft-3way-tiled".
 
 #include "../data/data.h"
 #include "snax-simbacore-lib.h"
 
 static inline uint32_t align64(uint32_t x) { return (x + 63u) & ~63u; }
 
-// --- l3-tile gathers from DRAM into contiguous tile-local buffers ---
+// --- Gathers of one l3-tile into contiguous buffers ---
 // in_tile: per k1-tile, copy slice s / l3-tile lt's m3-block (repeat over d).
 static inline void gather_in_tile(uint8_t* dst, uint32_t s, uint32_t lt) {
     for (uint32_t kt = 0; kt < M6_in_ktile_count; kt++) {
@@ -32,24 +31,21 @@ static inline void gather_tw2(uint8_t* dst, uint32_t lt) {
                       /*dst_stride=*/M6_tw2_gather_chunk, /*src_stride=*/M6_tw2_gather_src_stride, /*repeat=*/L2);
 }
 
-// A launch that opens an accumulation reads its K-step-0 psum from the zero buffer and
-// K-step 1 from the psum itself (R13 K-stride at temporal dim `kdim`).
+// K-step 0 reads the zero buffer, K-step 1 the psum. `kdim` is the temporal K dim of R13.
 #define psum_from_zero(zero, psum, kdim)                                             \
     do {                                                                             \
         write_csr(BASE_PTR_READER_13_LOW, (uint32_t)(zero));                         \
         write_csr(T_STRIDE_BASE_READER_13 + (kdim), (uint32_t)((psum) - (zero)));    \
     } while (0)
 
-// A start CSR fires on the write and holds the write until the unit is idle, so a GEMM launch
-// needs no streamer poll before it.
+// GEMM launch with blocking starts
 static inline __attribute__((always_inline)) void launch_gemm(uint32_t mode, uint32_t m, uint32_t k, uint32_t n) {
     set_simbacore_csr(mode, m, 1, k, 1, n);
     _set_streamer_start();
     _set_simbacore_start();
     write_csr(DELAYED_START_READER_11, 1);
 }
-// SIMD launch behind a truncated requantising GEMM: the core starts first, which resets its
-// zero padder so W3 takes the stale zero beats through the SIMD output path.
+// SIMD launch, core before streamers
 static inline __attribute__((always_inline)) void launch_simd(void) {
     while (read_csr(STREAMER_BUSY_CSR));
     set_simbacore_csr(M20_SIMD_CMUL_FP8, 0, 0, 0, 0, 0);
@@ -60,7 +56,7 @@ static inline __attribute__((always_inline)) void wait_core(uint32_t* simbacore_
     while (read_csr(SIMBACORE_BUSY));
     *simbacore_cycles += read_simbacore_perf_counter();
 }
-// W3-only program that drains the stale zero beats into `scratch`.
+// W3-only program that drains the stale beats into `scratch`
 static inline void cfg_drain(uint8_t* scratch) {
     static const int32_t ss[2] = {8, 16};
     static const int32_t tb[4] = {M6_stale_beats, 1, 1, 1};
@@ -72,7 +68,7 @@ static inline void cfg_drain(uint8_t* scratch) {
 int test() {
     int err = 0;
 
-    // L3: only the assembled full-dModel output (the H2 stays on-chip).
+    // L3: the output
     static uint8_t* ptr_output_l3 = NULL;
     if (snrt_global_core_idx() == 0) {
         (void)snrt_l3alloc(16 * 1024);
@@ -119,7 +115,7 @@ int test() {
 #define R13_DIM(N, D)                                           \
     write_csr(T_BOUND_BASE_READER_13 + (D), M6_R13_##N##_tb[D]); \
     write_csr(T_STRIDE_BASE_READER_13 + (D), M6_R13_##N##_ts[D])
-// The library setter programs R13 and W3 from one descriptor; R13 gets its own bounds after it.
+// The library setter programs R13 and W3 from one descriptor. This gives R13 its own bounds again.
 #define CFG_GEMM(W, N, IN_, PSUM, WN)                                                                                \
     do {                                                                                                             \
         set_isgemm_streamer_csr((uint32_t)(W), M6_R11_##N##_ss, M6_R11_##N##_tb, M6_R11_##N##_ts, (uint32_t)(IN_),     \
@@ -152,16 +148,14 @@ int test() {
         if ((KC) == 0 && p3_from_zero) psum_from_zero(ptr_zero, ptr_P3, 1);                      \
     } while (0)
 #define FINISH() wait_core(&simbacore_cycles)
-// The streamer outlives the SIMD core: wait for it before the DMA core may touch its buffers.
+// After a SIMD launch W3 is still writing when the core is done
 #define FINISH_SIMD()                        \
     do {                                     \
         wait_core(&simbacore_cycles);        \
         while (read_csr(STREAMER_BUSY_CSR)); \
     } while (0)
 
-    // Weights + zero buffer once; slice 0 inputs. Every later streamer program is written while
-    // the previous launch runs (the streamer latches its config at start). l3-tiles run in
-    // descending order so a cmul2's stale prefix lands in a tile block that is written later.
+    // Load the weights, the zero buffer and the first inputs. The l3-tiles run in descending order.
     if (snrt_is_dm_core()) {
         snrt_dma_start_1d(ptr_weight1, M6_dft_weight1, M6_length_weight1);
         snrt_dma_start_1d(ptr_weight2, M6_dft_weight2, M6_length_weight2);
@@ -193,7 +187,7 @@ int test() {
                                               (uint32_t)(ptr_H2c - stale), M6_W3_2_ss, M6_W3_2_tb, M6_W3_2_ts);
                     FINISH();
                 }
-                // cmul1 (F1, tw1 -> H2c): the fused W3 split write deinterleaves re/im.
+                // cmul1 (F1, tw1 -> H2c), with fused re/im deinterleave
                 launch_simd();
                 CFG_GEMM(ptr_weight2, 3, ptr_H2c, ptr_P, 3f);
                 psum_from_zero(ptr_zero, ptr_P, 2);
@@ -218,7 +212,7 @@ int test() {
                                       (uint32_t)(ptr_H2_full + lt * M6_h2_half_bytes - stale), M6_W3_4_ss,
                                       M6_W3_4_tb, M6_W3_4_ts);
                 FINISH();
-                // cmul2 (F2, tw2 -> H2_full): fused re/im split write into the tile's K-blocks.
+                // cmul2 (F2, tw2 -> K-blocks of the tile in H2_full), with fused re/im deinterleave
                 launch_simd();
                 if (i + 1 < M6_nb_l3)
                     CFG_GEMM1(0);
@@ -227,7 +221,7 @@ int test() {
                 FINISH_SIMD();
                 asm volatile("fence" ::: "memory");
             }
-            // Behind gemm2+cmul2: prefetch the next tile's in & tw1 (dead since gemm1/cmul1).
+            // Behind gemm2+cmul2: the next tile's in & tw1
             if (snrt_is_dm_core() && i + 1 < M6_nb_l3) {
                 gather_in_tile(ptr_in, s, lt - 1);
                 gather_tw1(ptr_tw1, lt - 1);
@@ -236,8 +230,7 @@ int test() {
             snrt_cluster_hw_barrier();  // C: H2_full ready; tw2 consumed
         }
 
-        // --- partition 3: K-tile the 2*L3 contraction over nb_l3 chunks from the TCDM H2,
-        //     accumulating NO_REQUANT and requantising on the last. ---
+        // --- partition 3 in nb_l3 K-chunks, requant on the last ---
         if (!p3_from_zero) {
             if (snrt_is_dm_core()) {
                 simba_dma_fill_zero(ptr_P3, M6_slot_size);
@@ -259,7 +252,7 @@ int test() {
                 FINISH();
             }
             if (M6_p3_hidden) {
-                // Drain the stale beats so the next GEMM (here or in a later program) starts clean.
+                // Drain the stale beats
                 launch_simd();
                 if (s + 1 < M6_nb_d) CFG_GEMM1(0);
                 FINISH_SIMD();
@@ -269,7 +262,7 @@ int test() {
             asm volatile("fence" ::: "memory");
         }
         if (M6_p3_hidden) {
-            // Behind partition 3: the next slice's first-tile inputs (dead since the last gemm2).
+            // Behind partition 3: the first inputs of the next slice
             if (snrt_is_dm_core() && s + 1 < M6_nb_d) {
                 gather_in_tile(ptr_in, s + 1, lt0);
                 gather_tw1(ptr_tw1, lt0);
@@ -277,7 +270,7 @@ int test() {
                 snrt_dma_wait_all();
             }
         } else {
-            // Compact layout: the psum overlays in/tw, so scatter and gather serially.
+            // Compact layout: the psum overlays in/tw, so scatter and gather serially
             snrt_cluster_hw_barrier();
             if (snrt_is_dm_core()) {
                 snrt_dma_start_2d(ptr_output_l3 + s * M6_out_block_slice, ptr_P3_out, M6_out_block_slice,

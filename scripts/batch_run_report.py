@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 """Persistent live report for batch runs (see batch_run.py).
 
-There is ONE report file, accumulated over time across batch runs, at the repo root:
+One report at the repo root accumulates the results of all batch runs:
     <root>/report.json   machine-readable, keyed by job id (app__tag)
     <root>/report.md     rendered Markdown table
 
-Each batch run writes its own logs/elfs to <root>/batch_run_out/<timestamp>/, and
-merges its results into the single report. A row records which batch run (timestamp)
-the stored number came from. The merge is self-cleaning PER JOB (app__tag): a batch
-run overwrites only the rows for the exact jobs it ran and keeps every other row, so
-configs you removed/commented out persist (flagged stale + sorted down). Rows
-accumulate across batch runs; prune report.json by hand to drop dead configs.
+A batch run overwrites only the rows of the jobs it ran and stamps them with its timestamp. All other rows
+stay, flagged as stale and sorted to the bottom. `batch_run.py --prune` drops the rows of configs that no
+longer exist. The logs and elfs of a run are in <root>/batch_run_out/<timestamp>/.
 
 Usage (run from the repo root, or pass the dir holding report.json):
     python3 scripts/batch_run_report.py                 # live-watch the report
@@ -28,23 +25,15 @@ from datetime import datetime, timezone
 
 # Markers emitted by the simulator (same ones the regression test parses).
 RE_ERRORS = re.compile(r"Finished with exit code\s+(\d+)")
-# vsim's own end-of-run summary. Its count is simulator faults ($error/$fatal/assert),
-# NOT the app's output-compare count -- any nonzero value is a real crash, not
-# quantization noise, so it is never eligible for the FP8 tolerance below.
+# End-of-run summary of the vsim: simulator faults ($error, $fatal, assertions), not the errors that the app counts
 RE_VSIM_ERRORS = re.compile(r"Errors:\s+(\d+)")
 RE_SIMBACORE = re.compile(r"Simbacore elapsed time:\s+(\d+)\s+cycles")
 RE_TOTAL = re.compile(r"Snitch elapsed time:\s+(\d+)\s+cycles")
 RE_L1 = re.compile(r"Expected L1 TCDM usage:\s+\d+\s+B\s+\((\d+)\s+KiB\)")
 RE_L1_OOM = re.compile(r"L1 TCDM OOM")
-# memsim's golden-free AGU audit prints its LOCATED layout-error count to stderr
-# (folded into the .memsim.log). This is more informative than the binary exit code
-# for the Model Err column: it is the actual number of streamer/AGU layout faults the
-# model located (bounds + producer->consumer), not just pass/fail.
+# Number of layout errors that memsim's AGU audit located
 RE_MODEL_AGU = re.compile(r"AGU layout audit:\s+(\d+)\s+located error")
-# memsim's safe-to-start co-sim prints the stale-read count at the app's actual start_cnts:
-# a config that releases a consumer before its producer has committed reads uncommitted data
-# (exactly the gross iscore_out/SUC-y vsim failures). This is the model's prediction that a
-# config produces WRONG OUTPUT, and it belongs in Model Err alongside the AGU faults.
+# Number of stale reads that memsim's safe-to-start check found
 RE_MODEL_S2S = re.compile(r"stale_z=(\d+)\s+stale_y=(\d+)")
 
 REPORT_JSON = "report.json"
@@ -76,8 +65,7 @@ _LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 
 
 def _dw(s):
-    """Display width: emoji occupy two columns but len() counts one; a markdown
-    link counts only its visible text (the url is hidden in a rendered view)."""
+    """Display width: an emoji takes two columns, and a markdown link shows only its text."""
     s = _LINK_RE.sub(r"\1", s)
     return len(s) + sum(1 for c in s if c in _WIDE)
 
@@ -88,11 +76,8 @@ def _pad(s, width, right=False):
 
 
 def _scan_log(path, regexes):
-    """Stream `path` line by line and return, per regex, the last findall() group it
-    matched (None if it never matched), or None if the file can't be opened. All the
-    markers here are single-line, so streaming is exact -- and it keeps memory bounded:
-    a runaway sim log (a putc_buffer stdout flood) can reach many GB, so reading it
-    whole with f.read() raises MemoryError."""
+    """Return the last findall() group of each regex in `path` (None without a match), or None if the file can't be
+    opened. Streams line by line, because the log of a runaway sim may not fit in memory."""
     last = [None] * len(regexes)
     try:
         with open(path, errors="replace") as f:
@@ -109,11 +94,8 @@ def _scan_log(path, regexes):
 def parse_log(path):
     """Return (errors, simbacore, total, l1_bytes, crashed) from a run log, or Nones.
 
-    `errors` is the app's own output-compare count from the "Finished with exit code N"
-    completion marker -- the only number the FP8 quantization tolerance applies to. A run
-    that never printed that marker did not complete; `crashed` is True when the log instead
-    ends on a simulator fault (vsim "Errors: N>0", e.g. a fatal RTL assertion), so it is
-    failed outright rather than judged against the tolerance."""
+    `errors` is the count of the app's "Finished with exit code N" marker, the only one that the FP8 tolerance applies
+    to. `crashed` is set when that marker is missing and the vsim reports a fault."""
     if not path or not os.path.exists(path):
         return None, None, None, None, False
     scanned = _scan_log(path, (RE_ERRORS, RE_SIMBACORE, RE_TOTAL, RE_L1, RE_VSIM_ERRORS))
@@ -129,8 +111,7 @@ def parse_log(path):
 
 
 def parse_model_agu_errors(path):
-    """The memsim AGU audit's located layout-error count from a .memsim.log, or None
-    if the line is absent (e.g. a vsim-only log, or --timing-only)."""
+    """Layout errors that the AGU audit located in a .memsim.log, or None if the line is absent."""
     if not path or not os.path.exists(path):
         return None
     scanned = _scan_log(path, (RE_MODEL_AGU,))
@@ -138,10 +119,7 @@ def parse_model_agu_errors(path):
 
 
 def parse_model_s2s_stale(path):
-    """Total stale reads (z + y) the safe-to-start co-sim located at the app's own
-    start_cnts, or None if the line is absent (not a P2 osCore->SUC->isCore app).
-    Nonzero = the model predicts this config releases a consumer too early and reads
-    uncommitted data -> wrong output (the gross vsim iscore_out/SUC-y failures)."""
+    """Stale reads (z + y) at the app's own start counts in a .memsim.log, or None if the line is absent."""
     if not path or not os.path.exists(path):
         return None
     scanned = _scan_log(path, (RE_MODEL_S2S,))
@@ -152,10 +130,8 @@ def parse_model_s2s_stale(path):
 
 
 def parse_build_log_l1(path):
-    """Read the memory model's predicted L1 peak (KiB) and OOM flag from a build
-    log. The model emits this during datagen, so it is the primary source for the
-    L1 column -- known at build time, no need to wait for (or even run) the sim,
-    and present even when an OOM aborts the build. Returns (l1_kib, oom)."""
+    """Return (l1_kib, oom) of the app's memory model from a build log, where they stand even if an OOM aborted the
+    build."""
     if not path or not os.path.exists(path):
         return None, False
     scanned = _scan_log(path, (RE_L1, RE_L1_OOM))
@@ -209,16 +185,7 @@ def _write_json_atomic(path, obj):
 
 
 def merge_run_into_report(report_dir, rundir):
-    """Merge one batch-run folder's current results into the persistent report.
-
-    report_dir holds report.json/report.md (e.g. the repo root); rundir is the
-    batch run's own timestamped log folder.
-
-    Self-cleaning, per JOB (app__tag): this run overwrites only the rows for the
-    exact jobs it ran; every other row is kept. So configs you removed or commented
-    out keep their last result instead of being wiped when a sibling config of the
-    same app reruns -- they're just flagged stale (⏰) and sorted to the bottom.
-    Rows accumulate across runs; prune report.json by hand to drop dead configs."""
+    """Merge the current results of the batch run in `rundir` into the report in `report_dir`."""
     stamp = os.path.basename(os.path.normpath(rundir))
     status = _read_json(os.path.join(rundir, "status.json"))
     if status is None:
@@ -230,24 +197,16 @@ def merge_run_into_report(report_dir, rundir):
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
     cur = status.get("jobs", {})
-    # Self-cleaning is PER JOB, not per app: this run overwrites only the exact jobs
-    # (app__tag) it ran; every other row is kept. So a config you removed or commented
-    # out persists with its last result (flagged stale + sorted to the bottom) instead
-    # of being wiped just because a sibling config of the same app reran.
     report.setdefault("jobs", {})
 
     for jid, job in cur.items():
         cached = job.get("cached", False)
         prev = report["jobs"].get(jid, {})  # existing row (carries the reused result)
         if cached:
-            # vsim was reused (no build/vsim), but the fast memsim model re-runs every batch on the
-            # cached elf -> keep the stored vsim columns but refresh the Model columns from the FRESH
-            # memsim log when present (else keep the stored row verbatim). Re-stamped -> renders 💾.
+            # Keep the stored vsim columns and refresh the Model columns if memsim ran
             row = {
                 **prev,
-                # `name` is display-only (popped before the app__tag jid is computed),
-                # so renaming a config reuses the cached vsim under the same jid. Refresh
-                # it from the fresh job so a rename shows up in the report.
+                # The labels are not part of the job id and may have changed
                 "name": job.get("name"),
                 "model": job.get("model"),
                 "batch_run": stamp,
@@ -258,8 +217,7 @@ def merge_run_into_report(report_dir, rundir):
             memsim_log = os.path.join(rundir, os.path.splitext(job["log"])[0] + ".memsim.log")
             if os.path.exists(memsim_log):
                 m_errors, m_sc, m_tot, _, _ = parse_log(memsim_log)
-                # Only overwrite the stored Model columns when the fresh memsim actually produced a
-                # SimbaCore number; a timeout / unparseable / config-mismatch run must not blank the row.
+                # A memsim run without a result does not blank the row
                 if m_sc is not None:
                     agu = parse_model_agu_errors(memsim_log)
                     stale = parse_model_s2s_stale(memsim_log)
@@ -273,32 +231,20 @@ def merge_run_into_report(report_dir, rundir):
             continue
         log_abs = os.path.join(rundir, job["log"])
         errors, sc, tot, sim_l1, crashed = parse_log(log_abs)
-        # memsim runs alongside the vsim into its own log. Scrape the same markers
+        # memsim writes its own log, with the same markers
         memsim_log = os.path.join(rundir, os.path.splitext(job["log"])[0] + ".memsim.log")
         m_errors, m_sc, m_tot, _, _ = parse_log(memsim_log)
-        # Model Err = the faults the model LOCATED, not its binary exit code (which a
-        # tiled-golden false positive can flip). Two located sources, summed:
-        #   - the golden-free AGU audit (bounds + producer->consumer + writer no-alias), and
-        #   - the safe-to-start co-sim's stale reads at the app's own start_cnts (a config
-        #     that releases a consumer too early -> reads uncommitted data -> wrong output).
-        # When either line is present the model ran, so the sum is authoritative; only fall
-        # back to the exit code for logs with no audit at all (vsim-only / --timing-only).
+        # Model Err: the errors that the AGU audit and the safe-to-start check located, or else the exit code
         agu = parse_model_agu_errors(memsim_log)
         stale = parse_model_s2s_stale(memsim_log)
         if agu is not None or stale is not None:
             m_errors = str(int(agu or 0) + int(stale or 0))
-        # L1 TCDM peak is a STATIC prediction the memory model emits during the build
-        # (datagen) -- read it straight from the build log rather than waiting for the
-        # sim to re-print the baked constant (whose format also varies per app, and
-        # which never appears at all when an OOM aborts the build). The OOM flag comes
-        # from the same place. Fall back to the sim log only if the app has no memory model.
+        # The memory model prints the L1 peak and the OOM flag during the build. Apps without one print it in the sim.
         build_log = os.path.join(rundir, os.path.splitext(job["log"])[0] + ".build.log")
         l1, oom = parse_build_log_l1(build_log)
         if l1 is None:
             l1 = sim_l1
-        # memsim's per-engine activity + TCDM-bandwidth timeline plot, rendered alongside
-        # the memsim log (sibling of the sim log). Absent for older runs / when memsim or
-        # matplotlib was unavailable -> stored as None (cell shows em-dash).
+        # Timeline plot of memsim
         plot_abs = os.path.join(rundir, os.path.splitext(job["log"])[0] + ".timeline.png")
         log_rel = os.path.relpath(log_abs, report_dir)
         report["jobs"][jid] = {
@@ -363,9 +309,7 @@ def _fmt_l1(s, oom=False):
 
 
 def _log_link(report_dir, log_rel):
-    """Clickable link to a job's most useful log: the sim log if it exists, else
-    the build log (e.g. a build failure never produced a sim log). Paths are
-    relative to report_dir so the link resolves from report.md living there."""
+    """Link to the sim log of a job, or to its build log if it never ran, relative to report_dir."""
     if not log_rel:
         return "—"
     build_rel = os.path.splitext(log_rel)[0] + ".build.log"
@@ -377,8 +321,7 @@ def _log_link(report_dir, log_rel):
 
 
 def _plot_link(report_dir, plot_rel):
-    """Clickable link to a job's memsim timeline figure, or em-dash if absent. Path is
-    relative to report_dir so the link resolves from report.md living there."""
+    """Link to the timeline plot of a job, or em-dash if absent, relative to report_dir."""
     if plot_rel and os.path.exists(os.path.join(report_dir, plot_rel)):
         return f"[plot]({plot_rel})"
     return "—"
@@ -415,9 +358,7 @@ def render_report(report_dir):
 
     head = current_commit(report_dir)
     jobs = report["jobs"]
-    # The most recent batch_run stamp = the run currently in progress (or, when
-    # viewing standalone, the last one). Rows from earlier runs are accumulated
-    # leftovers, not what we ran now -- mark their PASS distinctly.
+    # The current run or, when viewing standalone, the last one. PASS is marked differently in older rows.
     stamps = [e.get("batch_run") for e in jobs.values() if e.get("batch_run")]
     latest_run = max(stamps) if stamps else None
     counts = {}
@@ -434,8 +375,7 @@ def render_report(report_dir):
             commit_cell = f"{commit} ⚠️"
         else:
             commit_cell = commit
-        # Stale = not from the most recent batch run (any status): sort these to the
-        # bottom. The cell is just a marker, not the long timestamp (it's in report.json).
+        # Stale = not from the most recent batch run: marked with an icon and sorted to the bottom
         stale = bool(latest_run) and e.get("batch_run") != latest_run
         if stale:
             batch_cell = STALE_MARK
@@ -465,7 +405,7 @@ def render_report(report_dir):
             _plot_link(report_dir, e.get("timeline")),
         )
         rows.append((stale, row))
-    # Fresh rows first (stale at the bottom). Sort by user-define name, then app name
+    # Fresh rows first, then by user-defined name and app name
     rows.sort(key=lambda sr: (sr[0], sr[1][0], sr[1][2]))
     rows = [r for _, r in rows]
 

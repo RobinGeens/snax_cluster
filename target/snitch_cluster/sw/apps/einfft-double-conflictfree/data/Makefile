@@ -7,8 +7,7 @@ MK_DIR   := $(dir $(realpath $(lastword $(MAKEFILE_LIST))))
 DATA_DIR ?= $(realpath $(MK_DIR))
 CURR_DIR ?= $(DATA_DIR)
 
-# Reuse the einfft-tiled-is-osgemm golden data (identical arithmetic); only the on-chip
-# layout differs. APP_NAME selects the shared sbt output dir + datagen cache.
+# APP_NAME selects the sbt output directory and the datagen cache: this app uses the data of einfft-tiled-is-osgemm.
 APP_NAME = einfft-tiled-is-osgemm
 GENERATOR_CLASS = datagen.DataGeneratorEinfftMlpIsOs
 

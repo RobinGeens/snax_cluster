@@ -2,13 +2,11 @@
 """FIFO-depth sweep driver.
 
 Subcommands:
-  parity   -- fresh memsim vs vsim on every row (model quality table)
-  oat      -- one-at-a-time screen: per port, +1 and drop-to-1 vs CURRENT.
-              Produces oat.json: per-port weighted gradients + per-row usage map.
-  greedy   -- frontier: greedy-add from all-1 and greedy-remove from CURRENT,
-              union-Pareto, writes frontier.json + step traces.
-  refine   -- +1/-1 pairwise swap refinement at selected frontier budgets.
-  report   -- final Pareto table (both weight scenarios).
+  oat      -- one-at-a-time screen: per port, +1 and drop-to-1 vs CURRENT. Writes oat.json with
+              the weighted gradients per port and the ports that each row depends on.
+  greedy   -- greedy-add from the smallest depths and greedy-remove from CURRENT. Writes
+              frontier.json and the step traces.
+  refine   -- +1/-1 pairwise swaps at selected budgets of the frontier.
 """
 import json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -84,9 +82,7 @@ def cmd_greedy():
     def record(d, tot, phase):
         trace.append({"depths": list(d), "cost": cost(d), "total": tot, "phase": phase})
 
-    # -- greedy-add from the functional floor. R7 is pinned >= 4: the engine models the R7
-    # data read-ahead as 1x fifo_depth (documented compromise), so the 4-group BC refresh
-    # deadlocks below 4 -- the model cannot honestly evaluate R7 in {1,2,3}.
+    # -- greedy-add from the smallest depths that run. memsim deadlocks for R7 < 4.
     R7_MIN = 4
     d = [1] * 18
     for p, v in ((2, 2), (7, R7_MIN), (12, 2), (13, 2), (17, 2)):   # R2, R7, R12, R13, W3
@@ -115,9 +111,7 @@ def cmd_greedy():
         print(f"[add] +{PORT_NAMES[p]} -> cost={cost(d)} total={round(tot/1e6,3)} Mcc "
               f"(gain/cost {per_cost:.0f})", flush=True)
         ev.save()
-        # The add path serves the LOW-cost frontier only; the remove path (from the known-good
-        # CURRENT joint operating point) owns the mid/high-cost region. Stop crawling once the
-        # marginal gain collapses -- coordinate ascent can't climb the R12/R13/W3 joint step.
+        # Stop once the marginal gain collapses. The remove path covers the higher costs.
         flat = tot is not None and per_cost < 15000
         flat_run = flat_run + 1 if flat else 0
         if flat_run >= 3 or cost(d) >= 210: break

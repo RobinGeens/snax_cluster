@@ -3,11 +3,7 @@
 # Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
-# Standalone L1 TCDM memory model for the `main` app (non-tiled).
-# Two-phase Mamba: Phase 1 (in-proj + conv + x-proj) and Phase 2
-# (z-proj + dt-proj + SUC + out-proj). All buffers live in TCDM
-# sequentially; Phase 2 base starts after Phase 1's iscore_out end.
-# Memory reuse: P1 conv_out = P2 x, P1 iscore_out = P2 dt_in.
+# Standalone L1 TCDM memory model for the `main` app. See docs/dataflow/04_mamba_main.md.
 
 import os
 import sys
@@ -49,7 +45,7 @@ def build_report(params: dict) -> MemoryReport:
     report.add_section("Phase 1 (sequential in TCDM)", p1_bufs)
     p1_total = sequential_bytes([s for _, s in p1_bufs])
 
-    # Phase 2 buffers (sequential, base = after P1 iscore_out)
+    # Phase 2 buffers (sequential, behind the iscore_out of Phase 1)
     p2_bufs = [
         ("oscore_in",      L * dModel * FP8 // 8),
         ("oscore_weight",  dModel * dInner * FP8 // 8),
@@ -68,8 +64,7 @@ def build_report(params: dict) -> MemoryReport:
     report.add_section("Phase 2 (sequential, starts after P1 iscore_out)", p2_bufs)
     p2_total = sequential_bytes([s for _, s in p2_bufs])
 
-    # Peak: P1's iscore_out end + P2's max endpoint
-    # In main.c, P2 base = P1.addr_iscore_out + P1.length_iscore_out
+    # Peak: the end of P1's iscore_out plus all of Phase 2
     p1_iscore_out_end = sequential_bytes([s for _, s in p1_bufs])
     fused_peak = p1_iscore_out_end + p2_total
 

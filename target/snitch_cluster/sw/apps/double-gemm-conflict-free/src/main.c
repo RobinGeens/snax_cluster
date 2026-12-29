@@ -3,10 +3,8 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// Bank-conflict-free parallel OSGEMM + ISGEMM. Same arithmetic as is-osgemm-tiled, but
-// every buffer uses the bank-partitioned skip-128 layout so OSGEMM lives in TCDM banks
-// 0-15 and ISGEMM in banks 16-31. The two cores' streamers can then never collide.
-// Design + rationale: docs/dataflow/20_double_gemm_conflict_free.md
+// Parallel OSGEMM + ISGEMM without bank conflicts: OSGEMM buffers in banks 0-15, ISGEMM buffers in banks 16-31.
+// See docs/dataflow/20_double_gemm_conflict_free.md.
 
 #include "data.h"
 #include "snax-simbacore-lib.h"
@@ -38,12 +36,7 @@ int test_double_gemm_conflict_free() {
     }
     snrt_cluster_hw_barrier();
 
-    // Two bank-partitioned heaps that OVERLAP the same address region. OSGEMM fills the low
-    // 128 B of every 256 B block (addr[7]=0 -> banks 0-15); ISGEMM fills the high 128 B of the
-    // SAME blocks (base + 128 -> addr[7]=1 -> banks 16-31). Each buffer occupies 2x its logical
-    // size, but the opposite half belongs to the other GEMM rather than being wasted, so the
-    // total footprint is 2*max(OS, IS) instead of 2*OS + 2*IS. Since every length is a multiple
-    // of 128, 2x is a multiple of 256, so consecutive buffers stay aligned to their half.
+    // Two overlapping heaps: OSGEMM in the low half of every 256 B block, ISGEMM in the high half
     uint32_t os_base = ((uint32_t)snrt_l1_next() + 255u) & ~255u;
 
     // A_os and the CD accumulator are per chunk; with several chunks they ping-pong like the tiles.
@@ -70,7 +63,6 @@ int test_double_gemm_conflict_free() {
     snrt_cluster_hw_barrier();
 
     // One-time streamer setup: OSGEMM uses R0/R1/W0, ISGEMM uses R11/R12/R13/W3.
-    // The temporal bounds/strides in data.h already encode the skip-128 walk.
     if (snrt_global_core_idx() == 0) {
         set_streamer_csr((uint32_t)ptr_a_os[0], M3_R0_ss, M3_R0_tb, M3_R0_ts, M3_R0_en,         // R0: oscore A
                          (uint32_t)ptr_b_os[0], M3_R1_ss, M3_R1_tb, M3_R1_ts, M3_R1_en,      // R1: oscore B
@@ -107,10 +99,8 @@ int test_double_gemm_conflict_free() {
         start_cycles = snrt_mcycle();
     }
 
-    // Pipelined loop over the nb_chunks * nb_tiles tiles of the layer:
-    //   i in [0, total)       -> transfer_in tile i     (DM core; a chunk's first tile also brings A_os and C)
-    //   i in [1, total + 1)   -> compute     tile i-1   (core 0)
-    //   i in [2, total + 2)   -> transfer_out tile i-2  (DM core; a chunk's last tile also spills CD)
+    // Iteration i: load tile i (plus A_os and C at the start of a chunk), compute tile i-1,
+    // spill tile i-2 (plus CD at the end of a chunk)
     uint32_t total = nb_chunks * nb_tiles;
     for (uint32_t i = 0; i < total + NB_STAGES - 1; i++) {
         int buf = i % 2;

@@ -3,7 +3,7 @@
 
 #pragma once
 
-// Shorthand function to set only the streamers used in OSGeMM
+// Set the streamers of an OSGEMM launch and disable the others
 static inline __attribute__((always_inline)) void set_osgemm_streamer_csr(uint32_t A_ptr, const int32_t* A_ss, const int32_t* A_tb, const int32_t* A_ts,  //
                              uint32_t B_ptr, const int32_t* B_ss, const int32_t* B_tb, const int32_t* B_ts,  //
                              uint32_t D_ptr, const int32_t* D_ss, const int32_t* D_tb, const int32_t* D_ts) {
@@ -67,7 +67,7 @@ static inline __attribute__((always_inline)) void set_osgemm_streamer_csr(uint32
     write_csr(T_BOUND_BASE_WRITER_3, 0);
 }
 
-// Shorthand function to set only the streamers used in ISGEMM
+// Set the streamers of an ISGEMM launch and disable the others
 static inline __attribute__((always_inline)) void set_isgemm_streamer_csr(uint32_t A_ptr, const int32_t* A_ss, const int32_t* A_tb, const int32_t* A_ts,  //
                              uint32_t B_ptr, const int32_t* B_ss, const int32_t* B_tb, const int32_t* B_ts,  //
                              uint32_t CD_ptr, const int32_t* CD_ss, const int32_t* CD_tb, const int32_t* CD_ts) {
@@ -145,7 +145,7 @@ static inline __attribute__((always_inline)) void set_isgemm_streamer_csr(uint32
     write_csr(T_BOUND_BASE_WRITER_2, 0);
 }
 
-// Shorthand function to set only the streamers used in SIMD
+// Set the streamers of a SIMD launch and disable the others
 static inline __attribute__((always_inline)) void set_simd_streamer_csr(uint32_t A_ptr, const int32_t* A_ss, const int32_t* A_tb, const int32_t* A_ts,  //
                            uint32_t B_ptr, const int32_t* B_ss, const int32_t* B_tb, const int32_t* B_ts,  //
                            uint32_t C_ptr, const int32_t* C_ss, const int32_t* C_tb, const int32_t* C_ts) {
@@ -211,7 +211,7 @@ static inline __attribute__((always_inline)) void set_simd_streamer_csr(uint32_t
     write_csr(T_BOUND_BASE_WRITER_2, 0);
 }
 
-// Shorthand function to set only the streamers used in SIMD
+// Same for a SIMD op without input B
 static inline __attribute__((always_inline)) void set_simd_streamer_no_b(uint32_t A_ptr, const int32_t* A_ss, const int32_t* A_tb, const int32_t* A_ts,  //
                             uint32_t C_ptr, const int32_t* C_ss, const int32_t* C_tb, const int32_t* C_ts) {
     // Route input A to SUC BC: R7
@@ -261,8 +261,7 @@ static inline __attribute__((always_inline)) void set_simd_streamer_no_b(uint32_
     write_csr(T_BOUND_BASE_WRITER_1, 0);
     write_csr(T_BOUND_BASE_WRITER_2, 0);
 
-    // Fully initialize R13 to a safe disabled state
-    // The stride-zero bug forces bound=1 when stride=0, so all strides must be non-zero to keep R13 truly disabled.
+    // Disable R13. With an inner temporal stride of 0 the reader takes the bound as 1, so the strides are set as well.
     write_csr(S_STRIDE_BASE_READER_13, 1);
     write_csr(T_BOUND_BASE_READER_13 + 0, 0);
     write_csr(T_BOUND_BASE_READER_13 + 1, 0);
@@ -278,10 +277,10 @@ static inline __attribute__((always_inline)) void set_streamer_csr(
 
     uint32_t R0_ptr, const int32_t* R0_ss, const int32_t* R0_tb, const int32_t* R0_ts, bool R0_en,       // osCore in
     uint32_t R1_ptr, const int32_t* R1_ss, const int32_t* R1_tb, const int32_t* R1_ts, bool R1_en,       // oscore weight
-    uint32_t R2_ptr, const int32_t* R2_ss, const int32_t* R2_tb, const int32_t* R2_ts, bool R2_en,       // switchCore/ in
+    uint32_t R2_ptr, const int32_t* R2_ss, const int32_t* R2_tb, const int32_t* R2_ts, bool R2_en,       // switchCore in
     uint32_t R3_ptr, const int32_t* R3_ss, const int32_t* R3_tb, const int32_t* R3_ts, bool R3_en,       // switchCore weight
     uint32_t R4_ptr, const int32_t* R4_ss, const int32_t* R4_tb, const int32_t* R4_ts, bool R4_en,       // switchCore bias
-    uint32_t R5_ptr, const int32_t* R5_ss, const int32_t* R5_tb, const int32_t* R5_ts, bool R5_en,       // switchCore  matmul weight
+    uint32_t R5_ptr, const int32_t* R5_ss, const int32_t* R5_tb, const int32_t* R5_ts, bool R5_en,       // switchCore matmul weight
     uint32_t R6_ptr, const int32_t* R6_ss, const int32_t* R6_tb, const int32_t* R6_ts, bool R6_en,       // SUC A
     uint32_t R7_ptr, const int32_t* R7_ss, const int32_t* R7_tb, const int32_t* R7_ts, bool R7_en,       // SUC BC
     uint32_t R8_ptr, const int32_t* R8_ss, const int32_t* R8_tb, const int32_t* R8_ts, bool R8_en,       // SUC D

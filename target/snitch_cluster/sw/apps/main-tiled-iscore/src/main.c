@@ -3,12 +3,7 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// Async tiling on IS-core output in P1. P2 is unchanged. The P1 output is not transposed or quantized to FP8.
-// This was too difficult to implement because the output counter counts elements, not tiles.
-// NOTE This requires a IS-core output tile counter CSR. This is added in RTL, but was not taped out.
-//
-// What stays full in TCDM: oscore_in, dt_in (loaded from L3), iscore_out_P2.
-// What is tiled: conv_out (= P2 x) and z, y via L3; iscore_out_P1 via the async ring (nb_slots slots).
+// main-tiled with the P1 IS-core psum in an async ring. See docs/dataflow/09_async_tiling.md.
 
 #include "helper.c"
 #include "snax-simbacore-lib.h"
@@ -35,11 +30,7 @@ static inline void iscore_out_ring_loop(uint8_t* ring_base, uint8_t* l3_psum, ui
 int test_phase1_and_2() {
     int err = 0;
 
-    // ---- L3 staging buffers. Reserve 16 KiB at the L3 base to skip putc_buffer (see memory note).
-    //   conv_out_l3        : P1 spills here, P2 fetches into x_tile slots.
-    //   z_l3, y_l3         : P2 spills here per-tile (z and y stay tile-sized in TCDM, full in L3).
-    //   iscore_out_P1_l3   : the FULL P1 psum; the TCDM P1 ring spills/reloads here, then it is
-    //                        reassembled into the resident dt_in for Phase 2.
+    // ---- L3 buffers, behind the reserved putc_buffer region
     static uint8_t* ptr_conv_out_l3      = NULL;
     static uint8_t* ptr_z_l3             = NULL;
     static uint8_t* ptr_y_l3             = NULL;
@@ -53,14 +44,14 @@ int test_phase1_and_2() {
     }
     snrt_cluster_hw_barrier();
 
-    // ---- FULL TCDM buffers.
+    // ---- Full TCDM buffers
     void* tcdm_base_ptr = snrt_l1_next();
 
     uint8_t* ptr_oscore_in = (uint8_t*)tcdm_base_ptr;
-    // Golden reference, from L3
+    // dt_in is the reference, loaded from L3
     uint8_t* ptr_dt_in = ptr_oscore_in + M1_length_oscore_in;
     uint8_t* ptr_BC    = ptr_dt_in + M2_dt_to_BC_offset;
-    // P1 ring overlays dt_in's region
+    // The P1 ring overlays dt_in
     uint8_t* ptr_iscore_out_P1_ring   = ptr_dt_in;
     uint32_t iscore_out_P1_ring_bytes = nb_slots * M1_length_iscore_out_l_tile;
     uint32_t dt_in_region_bytes =
@@ -152,15 +143,14 @@ int test_phase1_and_2() {
         printf("Expected L1 TCDM usage: %u KiB\n", (uint32_t)(L1_TCDM_PEAK_BYTES / 1024));
         init_cycle_counter();
         start_cycles = snrt_mcycle();
-        // Note: no requant, no transpose.
+        // No requant, no transpose
         set_streamer_phase1((uint32_t)ptr_oscore_in, (uint32_t)ptr_oscore_weight_P1[0], (uint32_t)ptr_conv_weight[0],
                             (uint32_t)ptr_conv_bias[0], (uint32_t)ptr_iscore_weight_P1[0],
                             (uint32_t)ptr_iscore_out_P1_ring, (uint32_t)ptr_conv_out_tile[0]);
         set_simbacore_csr(M28_PHASE1_NO_REQUANT, seqLen, dModel, M1_dInner_tile, dtRank, xProjDim);
     }
 
-    // Preload Phase 1 non-tiled inputs. The isCore bias seeds the FULL P1 psum in L3 (every L-tile), then
-    // the first nb_slots ring slots are loaded so the ring can start accumulating immediately.
+    // Load the full Phase 1 inputs. The bias goes into the psum in L3, and its first L-tiles into the ring.
     if (snrt_is_dm_core()) {
         snrt_dma_start_1d(ptr_oscore_in, M1_oscore_in, M1_length_oscore_in);
         snrt_dma_start_1d(ptr_iscore_out_P1_l3, M1_iscore_bias, M1_length_iscore_out);
@@ -179,7 +169,7 @@ int test_phase1_and_2() {
     for (uint32_t i = 0; i < nb_tiles + 2; i++) {
         int buf = i % 2;
 
-        // Compute tile i-
+        // Compute tile i-1
         if (i >= 1 && i <= nb_tiles) {
             uint32_t tile      = i - 1;
             bool is_final_tile = (tile == nb_tiles - 1);
@@ -212,8 +202,7 @@ int test_phase1_and_2() {
             }
         }
 
-        // Prefetch next tile's inputs after compute, so the ring loop owns the DMA engine during the
-        // isCore phase (a prefetch issued before would queue ahead of the ring reloads and starve them).
+        // Load the next tile after the compute
         if (i < nb_tiles && snrt_is_dm_core()) {
             snrt_dma_start_1d(ptr_oscore_weight_P1[buf], M1_oscore_weight + i * M1_length_oscore_weight_tile,
                               M1_length_oscore_weight_tile);
@@ -242,7 +231,7 @@ int test_phase1_and_2() {
 
     if (snrt_global_core_idx() == 0) printf("[%u cc] P1 done\n", snrt_mcycle());
 
-    // Preload dt and BC golden reference from L3
+    // Load the reference dt and BC
     if (snrt_is_dm_core()) {
         snrt_dma_start_1d(ptr_dt_in, M1_iscore_out, M2_length_dt_BC);
         snrt_dma_start_1d((uint8_t*)ptr_iscore_out_P2, M2_iscore_bias, M2_length_iscore_out);
@@ -286,7 +275,7 @@ int test_phase1_and_2() {
             uint32_t tile      = i - 1;
             bool is_final_tile = (tile == nb_tiles - 1);
 
-            // Tile 0: base ptrs set by initial set_streamer_phase2. Tile > 0: preloaded in prev iter.
+            // Only the final tile requantises
             if (is_final_tile) write_csr(MODE, M2_PHASE2);
             start_simbacore_and_streamers(M2_R10_en, M2_R10_start_cnt, M2_R11_en, M2_R11_start_cnt);
             write_csr(STREAMER_START_CSR, 0);
@@ -294,7 +283,7 @@ int test_phase1_and_2() {
             write_csr(DELAYED_START_READER_10, 0);
             write_csr(DELAYED_START_READER_11, 0);
 
-            // Preload next tile's base ptrs while HW computes.
+            // Preload the base pointers of the next tile
             if (!is_final_tile) {
                 uint32_t next_tile = tile + 1;
                 int nbuf           = next_tile % 2;

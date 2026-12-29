@@ -111,7 +111,7 @@ Adding a new "bender_target" also involves adding the corresponding file list in
             {
                 snax_acc_name: "snax_simbacore",
                 bender_target: ["snax_simbacore"],
-                snax_tcdm_ports: 34, // Must match the sum of all streamer ports // ! this fails VERY quietly
+                snax_tcdm_ports: 34, // Must match the sum of all streamer ports. A mismatch fails silently
                 //                             R0      R1       R2-6    R7      R8-11   R12     R13     W0-2     W3
                 sparse_interconnect_config:  [[2, 2], [4, 4],  [5, 1], [4, 1], [4, 1], [4, 4], [4, 4], [3, 1], [4, 2]],
                 snax_wide_tcdm_ports: 0,

@@ -9,10 +9,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
-# Containers are named so an orphaned build can always be stopped: killing the
-# `podman run` client (or this script) leaves make/sbt running inside the
-# container, and only `podman rm -f` reliably ends it. Callers (regression_test.sh
-# and its watchdog) sweep the same prefix.
+# Named containers: make and sbt keep running inside when the podman client is killed, so the callers remove the
+# containers by name.
 CONTAINER_PREFIX="${CONTAINER_NAME_PREFIX:-buildsim_$$}"
 
 cleanup_containers() {
@@ -48,11 +46,10 @@ make CFG_OVERRIDE=cfg/snax_simbacore_cluster.hjson vsim_preparation
 make -k CFG_OVERRIDE=cfg/snax_simbacore_cluster.hjson sw
 IN_CONTAINER
 
-# Make simulator (independent of the apps, build it even if some apps failed above).
+# Make simulator, even if some apps failed
 cd "${ROOT_DIR}/target/snitch_cluster"
 make CFG_OVERRIDE=cfg/snax_simbacore_cluster.hjson bin/snitch_cluster.vsim
 
-# Re-surface a partial-build failure: the regression summary marks the build failed,
-# but the apps that DID build are already compiled and still get simulated.
+# Report the failed apps. The others can still be simulated.
 [ "${sw_status}" -eq 0 ] || echo "[build_sim] WARNING: app build returned ${sw_status}; some apps failed, the rest were built and the vsim is ready"
 exit "${sw_status}"

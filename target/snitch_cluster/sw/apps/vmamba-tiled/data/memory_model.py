@@ -3,17 +3,7 @@
 # Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
-# Standalone L1 TCDM memory model for the `vmamba-tiled` app.
-#
-# Per-direction: tiled Phase 1 + Phase 2 (same layout as main-tiled).
-#   Shared (always live): oscore_in + iscore_out_P1 (= dt_in for P2) + iscore_out_P2
-#   P1 ping-pong: oscore_weight, conv_weight, conv_bias, iscore_weight, conv_out_tile
-#   P2 ping-pong: oscore_weight, dt_weight_1, dt_weight_2, dt_bias, A, D, iscore_weight, x_tile, z_tile, y_tile
-#
-# After all directions: cross-merge (2 buffers at TCDM base)
-# Then RMSNorm (placed after merge buffers).
-#
-# Peak = max(shared + max(P1_pp, P2_pp), merge_end + rms)
+# Standalone L1 TCDM memory model for the `vmamba-tiled` app. See docs/dataflow/07_vmamba.md.
 
 import os
 import sys
@@ -45,9 +35,9 @@ def build_report(params: dict) -> MemoryReport:
         "dInner": dInner, "nb_tiles": nb,
     })
 
-    # Shared FULL buffers (always live across P1 and P2)
+    # Shared buffers
     len_oscore_in = L * dModel * FP8 // 8
-    len_iscore_out_P1 = bc_pad_iscore_out_bytes(params, L, xProjDim)  # BC bank pad §5.5 (= P2 dt_BC)
+    len_iscore_out_P1 = bc_pad_iscore_out_bytes(params, L, xProjDim)  # = dt_BC of Phase 2
     len_iscore_out_P2 = L * dModel * BF16 // 8
 
     shared_bufs = [
@@ -101,7 +91,7 @@ def build_report(params: dict) -> MemoryReport:
     report.add_section("Phase 2 ping-pong (×2 each, overlays P1)", p2_tiles)
     p2_pp = pingpong_bytes([s for _, s in p2_tiles])
 
-    # Cross-merge: 2 buffers at TCDM base (overlays everything)
+    # Cross-merge
     merge_bufs = [
         ("merge_a",  L * dInner * FP8 // 8),
         ("merge_b",  L * dInner * FP8 // 8),
@@ -109,7 +99,7 @@ def build_report(params: dict) -> MemoryReport:
     report.add_section("Cross-merge (overlays all at TCDM base)", merge_bufs)
     merge_end = sequential_bytes([s for _, s in merge_bufs])
 
-    # RMSNorm: overlays merge_b (no longer needed after cross-merge); merge_a stays live as widen source.
+    # RMSNorm overlays merge_b and reads merge_a
     D = dInner
     rms_bufs = [
         ("rms_x_bf16",  L * D * BF16 // 8),

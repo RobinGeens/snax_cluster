@@ -3,23 +3,7 @@
 # Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
-# Standalone L1 TCDM memory model for the `main-tiled` app.
-#
-# Two-phase Mamba with dInner-axis tiling and L3 ping-pong.
-#
-# Shared FULL (always live across P1 and P2):
-#   oscore_in, iscore_out_P1 (= dt_in for P2), iscore_out_P2
-#
-# Phase 1 ping-pong (×2 each):
-#   oscore_weight_tile, conv_weight_tile, conv_bias_tile,
-#   iscore_weight_tile, conv_out_tile (DMA to L3)
-#
-# Phase 2 ping-pong (×2 each, overlays P1 scratch):
-#   oscore_weight_tile, dt_weight_1_tile, dt_weight_2_tile, dt_bias_tile,
-#   A_tile, D_tile, iscore_weight_tile, x_tile (DMA from L3),
-#   z_tile (DMA to L3), y_tile (DMA to L3)
-#
-# Peak = shared + max(P1_pp, P2_pp)
+# Standalone L1 TCDM memory model for the `main-tiled` app. See docs/dataflow/04_mamba_main.md "main-tiled".
 
 import os
 import sys
@@ -49,9 +33,9 @@ def build_report(params: dict) -> MemoryReport:
         "xProjDim": xProjDim, "nb_tiles": nb,
     })
 
-    # Shared FULL buffers
+    # Shared buffers
     len_oscore_in = L * dModel * FP8 // 8
-    len_iscore_out_P1 = bc_pad_iscore_out_bytes(params, L, xProjDim)  # BC bank pad §5.5 (= P2 dt_BC)
+    len_iscore_out_P1 = bc_pad_iscore_out_bytes(params, L, xProjDim)  # = dt_BC of Phase 2
     len_iscore_out_P2 = L * dModel * BF16 // 8
 
     shared_bufs = [

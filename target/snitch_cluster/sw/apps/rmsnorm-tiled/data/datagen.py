@@ -5,11 +5,7 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# Tiled RMSNorm: identical math to the `rmsnorm` app, but the seqLen axis is split into
-# nb_tiles L-tiles so arbitrarily large seqLen fits TCDM. RMSNorm is per-token (row-wise),
-# so every L-tile is fully independent. The C side double-buffers the x tiles through L3
-# (DMA-in / compute / DMA-out overlap). Streamer programs are sized for one L-tile.
-# Design: docs/dataflow/14_rmsnorm_tiled.md
+# RMSNorm plus residual, split into nb_tiles L-tiles. See docs/dataflow/14_rmsnorm_tiled.md.
 
 import pathlib
 import sys
@@ -68,16 +64,14 @@ class DataGenerator(DataGeneratorBase):
             f"raise seqLen or lower nb_tiles"
         )
 
-        # Per-tile streamer programs (one L-tile of Lt rows). Layout matches the `rmsnorm`
-        # app with L -> Lt: x is [group][D][lane], rms is [group][lane], group = simdLanes rows.
+        # Streamer programs of one L-tile. x is [group][D][lane] and rms [group][lane], with simdLanes tokens per group
         bounds_and_strides_LtD = ([Lt * D // simdLanes], [simdLanes * BF16 // 8])
         bounds_and_strides_Lt = ([Lt // simdLanes], [simdLanes * BF16 // 8])
         streamers = {
             # one x tile
             "R7_x": bounds_and_strides_LtD,
             "W3_x": bounds_and_strides_LtD,
-            # FmaStream b/c walk for the fused "x*weight + y" pass: per channel, the weight row
-            # prepended to the y slot (row 0), then the channel's Lt/lanes y rows
+            # b/c operand of the FmaStream pass: per channel the weight row, then the y rows of the tile
             "R13_y": (
                 [1 + Lt // simdLanes, D],
                 [D * simdLanes * BF16 // 8, simdLanes * BF16 // 8],
@@ -115,7 +109,7 @@ class DataGenerator(DataGeneratorBase):
             "L_tile": Lt,
         }
 
-        # Golden data (full L x D). x/y/weight DMA'd from L3; out is the golden output (rmsnorm(x)*weight + y).
+        # Golden data of the full L x D tensors
         test_data = {name: "uint16_t" for name in ("x", "y", "out")}
         tests = {
             "expected": L * D,
@@ -123,8 +117,7 @@ class DataGenerator(DataGeneratorBase):
 
         self.build_mode(mode_id, streamers, scalars=scalars, test_data=test_data, tests=tests)
 
-        # Weight arrives pre-folded with sqrt(D) from the generator: the RSQRT pass yields
-        # 1/sqrt(Sum x^2), so the "* 1/D" of the true rms rides along in the folded weight.
+        # The generator folds sqrt(D) into this weight
         folded = self._read_data_int(f"M{mode_id}_weight_folded.bin")
         self.format_vector("uint16_t", f"M{mode_id}_weight", folded)
 

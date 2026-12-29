@@ -28,14 +28,14 @@
 #define SIMBACORE_PERFORMANCE_COUNTER (SIMBACORE_CSR_ADDR_BASE + 8)
 #define R10_DELAY_GAUGE (SIMBACORE_CSR_ADDR_BASE + 9)   // Number of tiles that have been streamed out of osCore
 #define R11_DELAY_GAUGE (SIMBACORE_CSR_ADDR_BASE + 10)  // Number of elements that have been streamed out of SUC
-#define ISCORE_TILE_CNT (SIMBACORE_CSR_ADDR_BASE + 11)  // Number of tiles that have been streamed out of isCore
+#define ISCORE_TILE_CNT (SIMBACORE_CSR_ADDR_BASE + 11)  // Number of output beats of isCore, psums included
 
 
 
 
 
 
-// Only stets the mode: rest is not used for SIMD
+// SIMD launches use only MODE and, in RMS, inner products and grouped FMAs, the group size n_acc
 static inline void set_simbacore_simd_mode(uint32_t mode) { write_csr(MODE, mode); }
 static inline void set_simbacore_simd_n_acc(uint32_t n_acc) { write_csr(D_MODEL, n_acc); }
 
@@ -45,7 +45,7 @@ static inline void set_simbacore_simd_n_acc(uint32_t n_acc) { write_csr(D_MODEL,
 // Set CSR to start SimbaCore
 static inline void _set_simbacore_start() { write_csr(SIMBACORE_START, 1); }
 
-// Aligned so the SimbaCore START that follows sits in the same fetch line (docs/dataflow/08, START pair).
+// Aligned to keep the SimbaCore START that follows in the same fetch line
 static inline void _set_streamer_start() {
     asm volatile(".balign 8\n csrwi " CSR_STR(STREAMER_START_CSR) ", 1");
 }
@@ -57,7 +57,7 @@ void wait_simbacore_and_streamer();
 // Read performance counter of the Streamer, a read-only CSR
 uint32_t read_streamer_perf_counter();
 
-// Read performance counter of GEMM, a read-only CSR
+// Read performance counter of SimbaCore, a read-only CSR
 uint32_t read_simbacore_perf_counter();
 
 // Zero a TCDM buffer via the DMA
@@ -73,8 +73,7 @@ uint32_t check_result_sample(uint8_t* output, uint8_t* output_golden, int32_t* s
                              int32_t test_sample_count, const char* tensor_name);
 uint32_t check_result_sample_u16(uint16_t* output, uint16_t* output_golden, int32_t* sample_indices,
                                  int32_t test_sample_count, const char* tensor_name);
-// For buffers living at AGU-swizzled addresses: golden read at the logical index,
-// result at its swizzled twin (both arrays come from datagen).
+// For swizzled buffers: compares the result at the swizzled index with the golden value at the logical index
 uint32_t check_result_sample_swz(const uint8_t* output, const uint8_t* output_golden, const int32_t* sample_indices,
                                  const int32_t* sample_indices_swz, int32_t test_sample_count, const char* tensor_name);
 

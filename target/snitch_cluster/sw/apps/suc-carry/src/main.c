@@ -1,22 +1,17 @@
 // Copyright 2025 KU Leuven.
 // Not released under license. All rights reserved.
 //
-// Stand-alone SUC, sequence-tiled with the SSM hidden state handed across L-tiles through the isCore
-// in_c/out_d streamer ports (R13/W3).
-//  See docs/dataflow/13_suc_carry.md.
+// Stand-alone SUC, sequence-tiled with state carry. See docs/dataflow/13_suc_carry.md.
 
 #include "helper.c"
 #include "snax-simbacore-lib.h"
 
-// L3 byte offset of L-tile `lt`'s x/z/y ConvFormat block (col-block 0). Successive col-blocks follow at
-// stride M2_xzy_colblock_src_stride; each is M2_xzy_colblock_bytes of contiguous ConvFormat data.
+// L3 byte offset of L-tile lt in the first col-block of x, z and y
 static inline uint32_t xzy_l3_tile_base(uint32_t lt) {
     return lt * M2_BC_windows_per_l_tile * M2_xzy_window_src_stride;
 }
 
-// DM-core: gather L-tile `lt`'s dt + BC (one L-tile each) + x/z into the slot. x/z land in ConvFormat
-// ([col-block][window][subtile]); the streamer transposes to SUCFormat, so each tensor is one 2D DMA of
-// M2_xzy_n_colblocks contiguous col-block bursts. dt/BC are interleaved per window in dt_BC.
+// DM core: gather dt, BC, x and z of L-tile lt into a slot
 static inline void gather_tile(uint32_t lt, uint8_t* dt_s, uint8_t* bc_s, uint8_t* x_s, uint8_t* z_s) {
     uint32_t dtbc_base = lt * M2_BC_windows_per_l_tile * M2_dtBC_window_src_stride;
     snrt_dma_start_2d(dt_s, M2_dt_BC + dtbc_base, M2_dt_pack_window_bytes, M2_dt_pack_window_bytes,
@@ -30,7 +25,7 @@ static inline void gather_tile(uint32_t lt, uint8_t* dt_s, uint8_t* bc_s, uint8_
                       M2_xzy_colblock_src_stride, M2_xzy_n_colblocks);
 }
 
-// DM-core: spill L-tile `lt`'s y (ConvFormat in the slot) to L3 as one 2D DMA of col-block bursts.
+// DM core: spill the y of L-tile lt to L3
 static inline void spill_tile(uint32_t lt, uint8_t* y_s, uint8_t* y_l3) {
     uint32_t base = xzy_l3_tile_base(lt);
     snrt_dma_start_2d(y_l3 + base, y_s, M2_xzy_colblock_bytes, M2_xzy_colblock_src_stride, M2_xzy_colblock_bytes,
@@ -53,12 +48,12 @@ static inline void set_streamer_suc_carry(uint32_t p_dt, uint32_t p_dw1, uint32_
                      p_z, M2_R10_ss, M2_R10_tb_sync, M2_R10_ts_sync, M2_R10_en,            // R10 SUC z
                      (uint32_t)0, 0, 0, 0, 0,                                              // R11 (disabled)
                      (uint32_t)0, 0, 0, 0, 0,                                              // R12 (disabled)
-                     p_state, M2_R13_state_ss, M2_R13_state_tb, M2_R13_state_ts, load_en,  // R13 SUC state IN
+                     p_state, M2_R13_state_ss, M2_R13_state_tb, M2_R13_state_ts, load_en,  // R13 SUC state in
 
                      (uint32_t)0, 0, 0, 0, 0,                                          // W0 (disabled)
                      (uint32_t)0, 0, 0, 0, 0,                                          // W1 (disabled)
                      p_y, M2_W2_ss, M2_W2_tb_sync, M2_W2_ts_sync, M2_W2_en,            // W2 SUC y out
-                     p_state, M2_W3_state_ss, M2_W3_state_tb, M2_W3_state_ts, save_en  // W3 SUC state OUT
+                     p_state, M2_W3_state_ss, M2_W3_state_tb, M2_W3_state_ts, save_en  // W3 SUC state out
     );
 }
 
@@ -77,8 +72,7 @@ int main() {
 
     void* tcdm_base_ptr = snrt_l1_next();
 #define _ALIGN64(p) ((uint8_t*)(((uintptr_t)(p) + 63u) & ~(uintptr_t)63u))
-    // weights / A / D / state are single-resident; dt / BC / x / z / y are double-buffered (2 slots) so the
-    // DM core can gather the next tile (and spill the previous) while the accelerator computes the current one.
+    // One buffer for the weights, A, D and the state, two slots for dt, BC, x, z and y
     uint8_t* ptr_dt_w1   = (uint8_t*)tcdm_base_ptr;
     uint8_t* ptr_dt_w2   = _ALIGN64(ptr_dt_w1 + M2_length_dt_weight_1);
     uint8_t* ptr_dt_bias = _ALIGN64(ptr_dt_w2 + M2_length_dt_weight_2);
@@ -90,8 +84,7 @@ int main() {
     for (int s = 0; s < 2; s++) {
         ptr_dt[s] = p;
         p         = _ALIGN64(p + M2_length_dt_l_tile);
-        // BC slots on a 2 KiB boundary: datagen pre-swizzles the BC windows against
-        // phase-0 slots (bc_swizzle, docs/dataflow/22_agu_xor_swizzle.md).
+        // 2 KiB-aligned for the swizzle
         ptr_BC[s] = (uint8_t*)(((uintptr_t)p + 2047u) & ~(uintptr_t)2047u);
         p         = _ALIGN64(ptr_BC[s] + slot_bc);
         ptr_x[s]  = p;
@@ -105,7 +98,7 @@ int main() {
 
     if (snrt_global_core_idx() == 0) init_cycle_counter();
 
-    // Load the L-independent operands once, and pre-gather tile 0 into slot 0.
+    // Load the operands that do not depend on L, and gather tile 0
     if (snrt_is_dm_core()) {
         snrt_dma_start_1d(ptr_dt_w1, M2_dt_weight_1, M2_length_dt_weight_1);
         snrt_dma_start_1d(ptr_dt_w2, M2_dt_weight_2, M2_length_dt_weight_2);
@@ -122,7 +115,7 @@ int main() {
         printf("\nStarting program: suc-carry (L=%d, dModel=%d, dInner=%d, NB=%u, L_tile=%u, bc=%u, dbuf)\n\n", seqLen,
                dModel, dInner, M2_NB_L_TILES, M2_L_tile, M2_BC_broadcast);
         if (bc_swizzle) write_csr(ADDR_REMAP_INDEX_READER_7, 1);  // BC read through the XOR swizzle
-        // One-time full config (slot 0); per tile only MODE, base pointers and the two boundary bounds change.
+        // Full program for slot 0
         set_streamer_suc_carry((uint32_t)ptr_dt[0], (uint32_t)ptr_dt_w1, (uint32_t)ptr_dt_w2, (uint32_t)ptr_dt_bias,
                                (uint32_t)ptr_A, (uint32_t)ptr_BC[0], (uint32_t)ptr_D, (uint32_t)ptr_x[0],
                                (uint32_t)ptr_z[0], (uint32_t)ptr_y[0], (uint32_t)ptr_state, true,
@@ -135,8 +128,7 @@ int main() {
     for (uint32_t lt = 0; lt < M2_NB_L_TILES; lt++) {
         uint32_t cur = lt & 1u;
 
-        // core 0: write MODE + start (config was preloaded), then preload the next tile's config
-        // while the accelerator runs.
+        // Core 0: start the tile, then preload the streamer program of the next one
         if (snrt_global_core_idx() == 0) {
             uint32_t mode = (lt == 0)                    ? M34_SUC_ONLY_STATE_SAVE
                             : (lt == M2_NB_L_TILES - 1u) ? M36_SUC_ONLY_STATE_LOAD
@@ -160,7 +152,7 @@ int main() {
             }
         }
 
-        // DM core (concurrent with compute): gather next tile + spill previous tile.
+        // DM core: gather the next tile, spill the previous one
         if (snrt_is_dm_core()) {
             if (lt + 1u < M2_NB_L_TILES)
                 gather_tile(lt + 1u, ptr_dt[cur ^ 1u], ptr_BC[cur ^ 1u], ptr_x[cur ^ 1u], ptr_z[cur ^ 1u]);
@@ -168,7 +160,7 @@ int main() {
             snrt_dma_wait_all();
         }
 
-        // core 0: wait for the accelerator to finish this tile.
+        // Core 0: wait for the tile
         if (snrt_global_core_idx() == 0) {
             while (read_csr(SIMBACORE_BUSY));
             while (read_csr(STREAMER_BUSY_CSR));
@@ -178,7 +170,7 @@ int main() {
         snrt_cluster_hw_barrier();
     }
 
-    // Epilogue: spill the last tile's y.
+    // Spill the last tile
     if (snrt_is_dm_core()) {
         spill_tile(M2_NB_L_TILES - 1u, ptr_y[(M2_NB_L_TILES - 1u) & 1u], ptr_y_l3);
         snrt_dma_wait_all();

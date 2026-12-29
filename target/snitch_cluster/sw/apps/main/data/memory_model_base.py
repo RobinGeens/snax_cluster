@@ -49,9 +49,7 @@ def pad_to_unroll(dim: int, unroll: int = D_INNER_UNROLL) -> int:
 
 
 def bc_pad_iscore_out_bytes(params: dict, L: int, xProjDim: int) -> int:
-    """P1 IS-core output / psum buffer (BF16), including the BC bank-conflict padding inserted after
-    every bank-transpose matrix. No-op when bc_pad_banks == 0.
-    See chisel-ssm docs/memory_layouts/05_xproj_format.md §5.5."""
+    """P1 IS-core output and psum buffer (BF16), including the bank padding of the BC matrices."""
     base = L * xProjDim * BF16 // 8
     pad_banks = params.get("bc_pad_banks", 0)
     if pad_banks == 0:
@@ -63,8 +61,7 @@ def bc_pad_iscore_out_bytes(params: dict, L: int, xProjDim: int) -> int:
 
 
 def bc_pad_dt_bc_bytes(params: dict, L: int, xProjDim: int) -> int:
-    """P2 dt_BC buffer (FP8), including the BC bank-conflict padding (§5.5). No-op when disabled.
-    In fused apps dt_BC overlaps the (larger, BF16) P1 iscore_out, so use that for the peak."""
+    """P2 dt_BC buffer (FP8), including the bank padding. In fused apps it overlaps the larger P1 iscore_out."""
     base = L * xProjDim * FP8 // 8
     pad_banks = params.get("bc_pad_banks", 0)
     if pad_banks == 0:

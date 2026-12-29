@@ -1,9 +1,4 @@
-// Copyright 2026 KU Leuven. memsim — value-carrying address space.
-// See target/snitch_cluster/sim/docs/memsim.md for the overall design.
-//
-// A sparse, lazily-backed, zero-initialized 32-bit address space. Reads of
-// never-written addresses return 0 (so .bss / fresh TCDM read as zero without
-// explicit init). Little-endian. Pages are 4 KiB.
+// Copyright 2026 KU Leuven. memsim — sparse, zero-initialized 32-bit little-endian address space.
 #pragma once
 #include <cstdint>
 #include <cstring>

@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""Score every evaluated depth vector (points.json + any *_trace.json from later sweep
-runs) under the weights in weights.json and write ../fifo_sweep_summary_batch_pareto.txt:
-the model Pareto front plus always-included reference rows (current config, the
-vsim-validated config, salvage variants). Evaluations come from eval_cache.json when
-present; missing ones re-run memsim (fast, no license). Run build_rows.py first if
-rows.json / weights.json are missing."""
+"""Score every evaluated depth vector (points.json and the *_trace.json of later sweeps) under weights.json and write
+../fifo_sweep_summary_batch_pareto.txt: the model Pareto front plus the rows in REF_NOTES. Missing evaluations run in
+memsim. Run build_rows.py first if rows.json or weights.json is missing."""
 import glob
 import json
 import os
@@ -75,7 +72,7 @@ def main():
         note = REF_NOTES.get(p["phase"], "")
         if not note and p["phase"].startswith("may"):
             note = "May main-full-optimal"
-        # thinning R0/R1/W0 below current is where vsim showed the model is optimistic
+        # memsim is optimistic for R0, R1 and W0 below their current depth
         if not note and any(p["depths"][i] < CURRENT[i] for i in (0, 1, 14)):
             note = "model-optimistic (thin R0/R1/W0 unvalidated)"
         lines.append(f"{r:<29} {w:<18} {p['cost']:>5} {p['total']/1e6:>10.2f} "

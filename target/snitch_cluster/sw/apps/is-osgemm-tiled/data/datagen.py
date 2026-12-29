@@ -72,10 +72,7 @@ class DataGenerator(DataGeneratorBase):
         self.len_b_is_tile = dInner * dModel * FP8 // 8 // nb
         self.len_cd = L * dModel * BF16 // 8
 
-        # One distinct bits[10:8] phase per concurrently-live stream, so lockstep sweeps
-        # land in disjoint bank groups. Ping-pong halves share their stream's phase. The
-        # psum pair R13/W3 stays identity-mapped (a swizzled same-buffer RMW pair
-        # collides with itself, see the docs).
+        # One swizzle phase per concurrently live stream; ping-pong halves share theirs
         self._cursor = 0
         self.off_a_os = self._alloc(self.len_a_os, 0)  # R0
         self.off_b_os = [self._alloc(self.len_b_os_tile, 1) for _ in range(2)]  # R1
@@ -108,9 +105,8 @@ class DataGenerator(DataGeneratorBase):
         return bytes(out)
 
     def emit_swizzled(self, ctype: str, name: str, elem_bytes: int, tile_bases: list[int], tile_len: int | None = None):
-        """Emit tensor `name` with each tile pre-swizzled for its TCDM destination, so a
-        plain 1-D DMA lands every element at its swizzled physical address.
-        tile_len in bytes; tile i is DMA'd to tile_bases[i % len(tile_bases)]."""
+        """Emit tensor `name` with every tile of tile_len bytes pre-swizzled for its TCDM destination,
+        tile_bases[i % len(tile_bases)]."""
         vals = self._read_data_int(f"{name}.bin")
         raw = b"".join(int(v).to_bytes(elem_bytes, "little") for v in vals)
         tl = tile_len if tile_len is not None else len(raw)
@@ -148,8 +144,7 @@ class DataGenerator(DataGeneratorBase):
         self.format("uint32_t", "dInner_tile", dInner_tile)
 
     def build_osgemm_data(self):
-        """OSGEMM (mode 3): A_os(seqLen x dModel) x B_os(dModel x dInner) = D_os(seqLen x dInner).
-        Tiles along dInner (N dimension for oscore). Prefix: M3_."""
+        """OSGEMM (mode 3, prefix M3_): D_os (seqLen x dInner) = A_os * B_os, tiled along dInner (its N axis)."""
         mode_id = 3
         assert f"M{mode_id}_OSGEMM" in self.kwargs, f"verify mode_id {mode_id} for OSGEMM"
         Mu = self.kwargs["seqLenUnroll"]
@@ -213,8 +208,7 @@ class DataGenerator(DataGeneratorBase):
         self.emit_samples_swz(mode_id, "D", len_d, self.off_d_os, self.len_d_os_tile)
 
     def build_isgemm_data(self):
-        """ISGEMM (mode 4): A_is(seqLen x dInner) x B_is(dInner x dModel) + C = D_is(seqLen x dModel).
-        Tiles along dInner (K dimension for iscore, accumulating). Prefix: M4_."""
+        """ISGEMM (mode 4, prefix M4_): D_is (seqLen x dModel) = C + A_is * B_is, tiled along dInner (its K axis)."""
         mode_id = 4
         assert f"M{mode_id}_ISGEMM" in self.kwargs, f"verify mode_id {mode_id} for ISGEMM"
         assert "M5_ISGEMM_NO_REQUANT" in self.kwargs

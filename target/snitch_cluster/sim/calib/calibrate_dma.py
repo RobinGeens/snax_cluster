@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
-# Copyright 2026 KU Leuven. memsim — calibrate DMA timing constants from a real
-# per-cycle DMA trace (logs/trace_chip_00_dma_*.log).
+# Copyright 2026 KU Leuven. memsim — derives the DMA latencies from a per-cycle DMA trace
+# (logs/trace_chip_00_dma_*.log) and writes them to constants.json next to this script.
 #
-# Each line is a per-cycle Python-dict snapshot. A burst *fires* on the cycle
-# where backend_burst_req_valid & backend_burst_req_ready are both 1; it carries
-# num_bytes/src/dst. The matching completion is the transfer_completed=1 pulse.
-# For an isolated (non-overlapping) transfer:
-#     gap = t_complete - t_fire ;  first_beat = gap - ceil(num_bytes/64)
-# We regress gap on ceil(bytes/64) over clean isolated transfers to get the
-# fixed first-beat latency (intercept) and per-beat cost (slope), split by route
-# (L3<->TCDM vs TCDM<->TCDM). Writes constants.json next to this script.
+# A transfer starts in the cycle where backend_burst_req_valid and backend_burst_req_ready are both 1 and
+# ends with the transfer_completed pulse. Queueing only lengthens this time, so the first-beat latency of a
+# route (L3 <-> TCDM, TCDM <-> TCDM) is the smallest (duration - beats).
 import json
 import os
 import re
@@ -41,10 +36,7 @@ def route(src, dst):
 
 
 def main(path):
-    # In-order FIFO pairing: the backend has one ID, so completions retire in
-    # fire order. gap = t_complete - t_fire = first_beat + beats + queueing.
-    # Queueing only INFLATES the gap, so the true pipeline first-beat latency is
-    # the FLOOR (min) of gap-beats per route, not the mean.
+    # Transfers complete in order (one backend ID).
     import collections
     q = collections.deque()      # (t_fire, beats, route)
     samples = {}                 # route -> list of (beats, gap)
@@ -79,7 +71,7 @@ def main(path):
               f"max={diffs[-1]}cc")
     print(f"unmatched fires at EOF: {overlapped}")
 
-    # Headline constants the timing model uses.
+    # Constants of the timing model (world.hpp)
     out["dma_first_beat_latency_cc"] = out.get("l3_tcdm", {}).get("first_beat_lat_cc", 20)
     out["dma_tcdm_first_beat_latency_cc"] = out.get("tcdm_tcdm", {}).get("first_beat_lat_cc", 10)
     out["dma_cost_per_beat_cc"] = 1.0

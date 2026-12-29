@@ -5,24 +5,8 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# Un-tiled OS-core 2-layer EinFFT MLP.
-#
-# Per (layer, branch) we run 4 OSGEMMs and one SIMD fuse pipeline per side
-# (real, imag). Branches are walked serially.
-#
-# This datagen handles ALL of the ConvFormat / OS-core / SIMD geometry so the
-# C side does no byte-permutation work:
-#   - The chisel reference now emits `output_*_real|imag` in ConvFormat per
-#     branch (= the same byte order the OS-core writes), so the SNAX program
-#     can verify TCDM directly.
-#   - `x_2_real|imag` is emitted in flatA per branch (= the OS-core A layout)
-#     so layer 2's A input is DMA'd straight in without any reformat.
-#   - `bias_*_*_bcast` is pre-expanded here: for each (branch, ConvFormat
-#     element position t) we store `bias[col(t)]`, so the SIMD ADD step
-#     reads it linearly with R13 alongside the linear-walked bf16_a buffer.
-#
-# OSGEMM streamer config + per-SIMD-step R7/R13/W3 configs are also emitted
-# here. The C side just calls `set_*_streamer_csr` with the right constants.
+# Un-tiled 2-layer EinFFT MLP on the OS-core, with the bias expanded over L in ConvFormat order.
+# See docs/dataflow/06_einfft_mlp.md.
 
 import pathlib
 import sys
@@ -61,11 +45,7 @@ class DataGenerator(DataGeneratorBase):
     # ------------------------------------------------------------------
     @staticmethod
     def _conv_walk_indices(L: int, dPerB: int, Mu: int, Nu: int, conv_unroll: int):
-        """Yield (row, col) for each conv-walk linear position in a (L, dPerB) tensor.
-
-        Loop order (outermost→innermost): d3 (tile-col), l2 (tile-row),
-        d2 (sub-tile col), l1, c. For L=Mu only one l2 iteration.
-        """
+        """Yield (row, col) for every linear position of a (L, dPerB) tensor in ConvFormat (loops d3, l2, d2, l1, c)."""
         assert L % Mu == 0 and dPerB % Nu == 0 and Nu % conv_unroll == 0
         for d3 in range(dPerB // Nu):
             for l2 in range(L // Mu):
@@ -76,9 +56,7 @@ class DataGenerator(DataGeneratorBase):
 
     def _expand_bias_conv_order(self, bias_flat: list[int], nBranches: int, L: int, dPerB: int,
                                 Mu: int, Nu: int, conv_unroll: int) -> list[int]:
-        """Pre-stage bias for R13 broadcast: for each (branch, conv-walk position t),
-        emit bias[branch][col(t)]. main.c's SIMD ADD reads this linearly alongside
-        bf16_a (which is in conv-walk byte order after the linear widen)."""
+        """Expand the bias over L in ConvFormat order: bias[branch][col(t)] for every position t."""
         assert len(bias_flat) == nBranches * dPerB
         out: list[int] = []
         for branch in range(nBranches):
@@ -136,10 +114,7 @@ class DataGenerator(DataGeneratorBase):
         }
 
         # ---- SIMD streamer configs ---------------------------------------------
-        # bf16 staging buffers are walked LINEARLY in conv-walk byte order (same
-        # byte order the OS-core W0 wrote rr/ii/ri/ir, just doubled width after
-        # widen). Lane k of R7 / R13 / W3 pairs at the same logical conv-walk
-        # element position — see docs/memory_layouts/10_simd.md §10.2 / §10.8.
+        # Every buffer is walked linearly in ConvFormat order
         n_fp8_cycles  = n_elems // 32                     # FP8: 32 lanes/cycle
         n_bf16_cycles = n_elems // 16                     # BF16: 16 lanes/cycle
 
@@ -179,7 +154,7 @@ class DataGenerator(DataGeneratorBase):
         shared_bytes = (
             len_x + len_x +                                # x_real, x_imag (layer 1)
             len_x + len_x +                                # x_2_real, x_2_imag (layer 2)
-            len_out + len_out +                            # l1_real, l1_imag (verify against ConvFormat ref)
+            len_out + len_out +                            # l1_real, l1_imag
             len_out + len_out +                            # l2_real, l2_imag
             len_bias_bcast * 4                             # b1_re/im, b2_re/im (pre-expanded)
         )
@@ -196,9 +171,6 @@ class DataGenerator(DataGeneratorBase):
               f"(shared {_align64(shared_bytes)} B, per-branch {per_branch_bytes} B)")
 
         # ---- Pre-expand the bias buffers --------------------------------------
-        # The chisel datagen writes bias as nBranches × dPerB BF16 ints (one int
-        # per line) into M3_bias_<X>_<re|im>.bin. We expand to conv-walk order
-        # and emit as a new uint16_t array DMA'd straight into TCDM.
         bias_names = ("bias_1_real", "bias_1_imag", "bias_2_real", "bias_2_imag")
         bias_expanded: dict[str, list[int]] = {}
         for name in bias_names:

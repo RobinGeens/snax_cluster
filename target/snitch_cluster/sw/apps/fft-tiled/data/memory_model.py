@@ -18,11 +18,7 @@ STACK_RESERVE = 12 * 1024  # core stacks + TLS at the top of the TCDM
 
 
 def plan(params: dict) -> dict:
-    """Buffer sizes and the layout mode (shared with datagen).
-
-    direct: Phase B's K-tile 0 is the re half, written in place by the CMul (needs nb_tiles_B == 2).
-    resident: the im half also stays in TCDM, clear of the partition-2 psum (no L3 round trip).
-    """
+    """Buffer sizes and the layout mode (direct, resident or fallback), shared with the datagen."""
     L, dModel, L1, L2 = params["seqLen"], params["dModel"], params["L1"], params["L2"]
     nb_A = params["nb_tiles"]
     nb_B = params.get("nb_tiles_B", nb_A)

@@ -3,13 +3,7 @@
 # Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
-# Standalone L1 TCDM memory model for the `vmamba` app (non-tiled).
-#
-# Per-direction: Phase 1 + Phase 2 (same layout as `main`).
-# After all 4 directions: cross-merge (2 buffers overlay P1+P2 base)
-# then RMSNorm (buffers placed after P1+P2 end).
-#
-# Peak = max(fused P1+P2, merge, rmsnorm_end)
+# Standalone L1 TCDM memory model for the `vmamba` app. See docs/dataflow/07_vmamba.md.
 
 import os
 import sys
@@ -39,7 +33,7 @@ def build_report(params: dict) -> MemoryReport:
         "dInner": dInner, "xProjDim": xProjDim,
     })
 
-    # Phase 1 buffers (sequential)
+    # Phase 1
     p1_bufs = [
         ("oscore_in",      L * dModel * FP8 // 8),
         ("oscore_weight",  dModel * dInner * FP8 // 8),
@@ -52,7 +46,7 @@ def build_report(params: dict) -> MemoryReport:
     report.add_section("Phase 1 (per-direction, sequential in TCDM)", p1_bufs)
     p1_total = sequential_bytes([s for _, s in p1_bufs])
 
-    # Phase 2 buffers (sequential, base after P1 iscore_out)
+    # Phase 2
     p2_bufs = [
         ("oscore_in",      L * dModel * FP8 // 8),
         ("oscore_weight",  dModel * dInner * FP8 // 8),
@@ -72,7 +66,7 @@ def build_report(params: dict) -> MemoryReport:
     p2_total = sequential_bytes([s for _, s in p2_bufs])
     fused_p1p2 = p1_total + p2_total
 
-    # Cross-merge: 2 buffers overlaying TCDM base
+    # Cross-merge
     merge_bufs = [
         ("merge_a",  L * dInner * FP8 // 8),
         ("merge_b",  L * dInner * FP8 // 8),
@@ -80,7 +74,7 @@ def build_report(params: dict) -> MemoryReport:
     report.add_section("Cross-merge (overlays P1+P2 base)", merge_bufs)
     merge_total = sequential_bytes([s for _, s in merge_bufs])
 
-    # RMSNorm: placed after P1+P2 end (after the full P1+P2 region, not after merge)
+    # RMSNorm
     D = dInner
     rms_bufs = [
         ("rms_x_bf16",  L * D * BF16 // 8),

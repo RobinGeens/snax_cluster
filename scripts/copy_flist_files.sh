@@ -99,7 +99,7 @@ while IFS= read -r file_path; do
 done < "$TEMP_FILE"
 
 
-# Collect ALL directories (including intermediate ones) that need to be created
+# Collect all directories (including intermediate ones) that need to be created
 ALL_DIRS="/tmp/all_dirs_$$.txt"
 > "$ALL_DIRS"  # Clear file
 

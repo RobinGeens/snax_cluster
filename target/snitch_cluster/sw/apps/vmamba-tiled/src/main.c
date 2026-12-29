@@ -3,14 +3,7 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// dInner-tiled VMamba SS2D: per-direction tiled Phase 1 + Phase 2,
-// then cross-merge (SIMD ADD) and RMSNorm.
-//
-// Per direction k (K=4):
-//   Phase 1 (tiled): osCore(in_proj) + SwitchCore(conv1d+SiLU) + IS-core(x_proj)
-//   Phase 2 (tiled): osCore(z) + SwitchCore(dt_proj) + SUC + IS-core(out_proj)
-// Cross-merge: sum 4 inverse-permuted y_k via SIMD ADD
-// RMSNorm: 8-step SIMD chain (widen, RMS, div, sqrt, recip, mul_rms, mul_weight, narrow)
+// dInner-tiled VMamba SS2D. See docs/dataflow/07_vmamba.md.
 
 #include "helper.c"
 #include "snax-simbacore-lib.h"
@@ -26,7 +19,7 @@ static inline uint16_t fp32_to_bf16(float f) {
 int test_ss2d_tiled() {
     int err = 0;
 
-    // ---- L3 staging buffers ----
+    // ---- L3 buffers, behind the reserved putc_buffer region ----
     static uint8_t* ptr_conv_out_l3 = NULL;
     static uint8_t* ptr_z_l3        = NULL;
     static uint8_t* ptr_y_l3        = NULL;
@@ -38,8 +31,7 @@ int test_ss2d_tiled() {
     }
     snrt_cluster_hw_barrier();
 
-    // ---- FULL TCDM buffers. Base aligned to the swizzle key period so datagen's
-    // bc_swizzle phase anchor (iscore_out at base + M1_length_oscore_in) holds.
+    // ---- Full TCDM buffers. The datagen swizzles iscore_out for a 2 KiB-aligned base. ----
     void* tcdm_base_ptr = (void*)(((uintptr_t)snrt_l1_next() + 2047u) & ~(uintptr_t)2047u);
 
     uint8_t* ptr_oscore_in      = (uint8_t*)tcdm_base_ptr;
@@ -139,7 +131,7 @@ int test_ss2d_tiled() {
     // Per-direction loop
     // ==========================
     for (uint32_t k = 0; k < K; k++) {
-        // ---- Load per-direction FULL data ----
+        // ---- Load the full data of direction k ----
         if (snrt_is_dm_core()) {
             snrt_dma_start_1d(ptr_oscore_in, M2_oscore_in_K + k * dir_size_oscore_in, M1_length_oscore_in);
             snrt_dma_start_1d(ptr_iscore_out_P1, M2_iscore_bias, M1_length_iscore_out);
@@ -326,7 +318,7 @@ int test_ss2d_tiled() {
     }
 
     // ---- Cross-merge: sum 4 inverse-permuted y_k via SIMD ADD ----
-    // Reuse TCDM base for merge buffers (P1/P2 data no longer needed)
+    // The merge buffers reuse the P1/P2 memory
     uint8_t* ptr_merge_a = (uint8_t*)tcdm_base_ptr;
     uint8_t* ptr_merge_b = (uint8_t*)tcdm_base_ptr + dir_size_y_invperm;
     uint32_t merge_len   = dir_size_y_invperm;
@@ -360,7 +352,7 @@ int test_ss2d_tiled() {
 
     snrt_cluster_hw_barrier();
 
-    // ---- RMSNorm: 8-step SIMD chain ----
+    // ---- RMSNorm ----
     uint16_t* ptr_rms_x             = (uint16_t*)(tcdm_base_ptr + M12_addr_rms_x_bf16);
     uint16_t* ptr_rms_c             = (uint16_t*)(tcdm_base_ptr + M12_addr_rms_const);
     uint16_t* ptr_rms_w             = (uint16_t*)(tcdm_base_ptr + M12_addr_rms_weight);
@@ -403,7 +395,7 @@ int test_ss2d_tiled() {
         wait_simbacore_and_streamer();
         rms_cycles += read_simbacore_perf_counter();
 
-        // 1/√  (single RSQRT pass: sqrt then reciprocal)
+        // 1/√
         set_simd_streamer_no_b((uint32_t)ptr_rms_vec, M12_R7_rms_ss, M12_R7_rms_tb, M12_R7_rms_ts,
                                (uint32_t)ptr_rms_vec, M12_W3_rms_ss, M12_W3_rms_tb, M12_W3_rms_ts);
         set_simbacore_simd_mode(M45_SIMD_RSQRT_BF16);
@@ -452,7 +444,7 @@ int test_ss2d_tiled() {
         printf("DMA latency hiding: P1=%s, P2=%s\n", _p1_dma_done < _p1_compute_done ? "ok" : "STALL",
                _p2_dma_done < _p2_compute_done ? "ok" : "STALL");
         printf("Test VMamba SS2D tiled: H=%d, W=%d, dModel=%d, K=%d, nb_tiles=%d\n", H, W, dModel, K, nb_tiles);
-        printf("%s: %u/%d errors.\n", err ? "FAIL" : "PASS", err, 2 * nb_test_samples);
+        printf("%s: %u/%d errors.\n", err ? "FAIL" : "PASS", err, nb_test_samples);
     }
 
     snrt_cluster_hw_barrier();

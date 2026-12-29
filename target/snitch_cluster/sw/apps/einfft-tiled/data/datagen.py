@@ -5,12 +5,7 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# Datagen for the N-tiled, per-tile-fuse OS-core 2-layer EinFFT MLP.
-# Dataflow, tiling rationale, and TCDM footprint: docs/dataflow/06_einfft_mlp.md.
-#
-# Emits per-tile OSGEMM streamer config (N_t = N_full / nb_tiles), per-tile
-# SIMD streamer bounds (n_elems = L * dPerB_t), and the mini-expanded bias
-# (conv-walk order) sliced per tile via length_bias_mini_tile.
+# N-tiled EinFFT MLP on the OS-core with a SIMD fuse per tile. See docs/dataflow/06_einfft_mlp.md.
 
 import pathlib
 import sys
@@ -75,10 +70,8 @@ class DataGenerator(DataGeneratorBase):
     def _semi_expand_bias(
         self, bias_flat: list[int], nBranches: int, dPerB: int, seqLen: int, Mu: int, Nu: int, conv_unroll: int
     ) -> list[int]:
-        """Semi-expand bias: repeat each conv_unroll-wide column group
-        (16/conv_unroll) times per BF16 cycle. One row of d2 groups per d3 block;
-        the program replicates it L/Mu times in TCDM so R13 walks flat.
-        Size: (dPerB/Nu)*(Nu/cu)*32 bytes/branch."""
+        """Bias as stored in L3: one row of d2 groups per d3 block, each group of conv_unroll columns repeated to fill
+        a BF16 beat. The program repeats the row L/Mu times in TCDM."""
         repeat = 16 // conv_unroll
         groups_per_d3 = Nu // conv_unroll
         n_d3 = dPerB // Nu
@@ -120,7 +113,7 @@ class DataGenerator(DataGeneratorBase):
         # OS-core MatmulDims (per branch, per matmul): A=(L, dPerB), B=(dPerB, dPerB), D=(L, dPerB)
         M = seqLen // Mu  # 1 for L = Mu
         K = dPerB
-        N_full = dPerB // Nu  # 2 for default
+        N_full = dPerB // Nu
         downsized_K = int(K / b_downsize_factor)
         assert downsized_K == K / b_downsize_factor
         assert downsized_K * b_in_width == K * b_array_width
@@ -131,10 +124,9 @@ class DataGenerator(DataGeneratorBase):
             f"dPerB ({dPerB}) must be a multiple of dInnerUnroll * nb_tiles ({Nu} * {nb_tiles})"
         )
         N_t = N_full // nb_tiles
-        # Pair the four per-tile matmuls as two concat OSGEMMs so N_cat=2*N_t>=2.
-        # Rationale: docs/dataflow/06_einfft_mlp.md §6.2.
+        # The four matmuls of a tile run as two OSGEMMs on [W_re | W_im]
         assert N_t >= 1, f"N_t = N_full / nb_tiles = {N_full} / {nb_tiles} = {N_t} < 1; need nb_tiles <= N_full."
-        N_cat = 2 * N_t  # concat OSGEMM N (rr|ri or ir|ii), all real
+        N_cat = 2 * N_t  # N of one OSGEMM (rr | ri or ir | ii)
         dInner_cat = N_cat * Nu  # CSR dInner for the concatenated OSGEMM
         dPerB_t = dPerB // nb_tiles
         n_elems_tile = seqLen * dPerB_t  # SIMD operates per real sub-tile (rr/ri/ir/ii)
@@ -156,15 +148,11 @@ class DataGenerator(DataGeneratorBase):
             ),
         }
 
-        # ---- SIMD streamer configs (PER-TILE: one N-tile per fuse) ----------
+        # ---- SIMD streamer configs (one N-tile per fuse) ----------
         n_fp8_cycles = n_elems_tile // 32
         n_bf16_cycles = n_elems_tile // 16
 
-        # R13 bias: 4-dim walk over mini-expanded bias (per tile = N_t d3 blocks).
-        # dim0: l1-block repeat (stride=0 → Reader repeater handles it)
-        # dim1: l2 repeat (stride=0 → AGU natively stays; NOT innermost, no workaround)
-        # dim2: d2 group advance
-        # dim3: d3 block advance (only N_t blocks belong to this tile)
+        # R13 walk over the expanded bias, inner to outer: l1-block repeat, l2 and d2 within a d3 block, d3 blocks
         groups_per_d3 = Nu // conv_unroll  # 6
         group_bytes = 16 * BF16 // 8  # 32
         l2_count = seqLen // Mu
@@ -172,7 +160,7 @@ class DataGenerator(DataGeneratorBase):
         r13_bias_tb = [
             Mu // (16 // conv_unroll),  # 4: l1-block repeat (repeater)
             dim1_bound,  # l2*d2 flat walk within d3
-            N_t,  # d3 blocks in ONE tile
+            N_t,  # d3 blocks of a tile
             1,
         ]
         r13_bias_ts = [0, group_bytes, dim1_bound * group_bytes, 0]
@@ -214,20 +202,18 @@ class DataGenerator(DataGeneratorBase):
         len_out = nBranches * len_out_branch
 
         # ---- TCDM footprint sanity check --------------------------------------
-        # (L3-staged) layout: only the CURRENT branch's slots live in TCDM.
-        # x/bias_bcast/output DMA per (layer, branch); 4 output arrays
-        # (l1_re/im, l2_re/im) live in L3 (snrt_l3alloc).
+        # Only the buffers of one branch are resident
         def _align64(v: int) -> int:
             return (v + 63) & ~63
 
         per_branch_resident = (
-            _align64(len_x_branch) * 2  # x_re_b + x_im_b (FULL: reused by every N-tile)
-            + _align64(len_bias_mini_branch) * 2 * 2  # b_re_pp[2] + b_im_pp[2] (FULL per branch)
+            _align64(len_x_branch) * 2  # x_re_b + x_im_b
+            + _align64(len_bias_mini_branch) * 2 * 2  # b_re_pp[2] + b_im_pp[2]
             + _align64(len_bias_cmp_branch) * 2  # L3-form bias rows (re, im)
-            + _align64(len_d_tile) * 2 * 2  # out_re_pp[2] + out_im_pp[2] (TILE, ping-pong)
+            + _align64(len_d_tile) * 2 * 2  # out_re_pp[2] + out_im_pp[2]
             + _align64(len_w_cat_tile) * 2  # W_pp[2]: combined [W_re|W_im] ping-pong
             + _align64(len_d_cat) * 2  # out_A=[rr|ri], out_B=[ir|ii]
-            + _align64(len_bf16)  # bf16_a (TILE)
+            + _align64(len_bf16)  # bf16_a
         )
         total_l1_bytes = per_branch_resident
         assert (

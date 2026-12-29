@@ -5,10 +5,8 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# Element-wise FP8 sum of nb_in tensors, nb_tiles tiles of numElem elements that the C side double-buffers
-# through TCDM. Golden data: the SIMD generator's FP8 add over one tile, which every tile reuses; operands
-# beyond the second are rotations of a and b, with the chained sum from fp8_ref.
-# Design: docs/dataflow/23_add_tiled.md
+# Element-wise FP8 sum of nb_in tensors over nb_tiles tiles. The golden data covers one tile, which every tile reuses.
+# See docs/dataflow/23_add_tiled.md.
 
 import pathlib
 import sys

@@ -35,9 +35,9 @@ SBT_GEN_DIR  := $(CHISEL_SSM)/generated/data/$(APP_NAME)
 GENERATOR_ARGS := $(strip $(shell grep -E '^[[:space:]]*("[^"]+"|[A-Za-z0-9_]+)[[:space:]]*:' $(WORKLOAD_PARAMS) | sed -e 's://.*$$::' -e 's/[",{}]//g' -e 's/^[[:space:]]*//;s/[[:space:]]*$$//' -e 's/[[:space:]]*:[[:space:]]*/=/' | tr '\n' ' '))
 GENERATOR_ARGS += name=$(APP_NAME)
 
-# Only use data-shape args for the cache key
+# Only use data-shape args for the cache key. scripts/batch_run.py reads the filter-out list.
 DATAGEN_CACHE_DIR := $(CLUSTER_DIR)/.datagen_cache/$(APP_NAME)
-CACHE_ARGS        := $(filter-out nb_tiles% nb_l_tiles% nb_slots% nb_dt_tiles% nb_dt_slots% safe_to_start% bc_swizzle% out_proj% nb_in% force% name=%,$(GENERATOR_ARGS))
+CACHE_ARGS        := $(filter-out nb_tiles% nb_l_tiles% nb_slots% nb_dt_tiles% nb_dt_slots% safe_to_start% bc_swizzle% bank_split% out_proj% nb_in% force% name=%,$(GENERATOR_ARGS))
 
 .PHONY: clean-cache cache-seed
 
@@ -55,18 +55,11 @@ cache-seed:
 	echo "[DATAGEN CACHE] Seeded $(APP_NAME) → $$CACHE_KEY"
 
 # Step 1: ensure sbt golden data exists (from cache or fresh run).
-# Step 2: always run Python datagen to produce data.h (fast, encodes nb_tiles).
+# Step 2: always run Python datagen to produce data.h.
 #
-# The whole block is serialized with flock on a per-app lockfile. SBT_GEN_DIR is a single
-# dir shared by every build of this app, so without the lock a concurrent build (e.g. the
-# batch runner launching the same app at a different seqLen) would rm -rf / sbt / tar-extract
-# into SBT_GEN_DIR mid-flight — tarring a mixed dir and reading the wrong params.hjson into
-# data.h. That poisons the cache (tar keyed for one seqLen holding another's params) and makes
-# main.c compile with mismatched buffer sizes → TCDM overflow. The sanity check then refuses
-# any params.hjson whose seqLen/dModel disagree with the requested params, turning a silent
-# corruption into a loud build failure.
-# sbt runs with -batch and closed stdin: a failed project load then fails the build instead
-# of spinning forever on the interactive "(r)etry?" prompt while holding the flock.
+# The lock covers the whole rule, because all builds of an app share SBT_GEN_DIR. The check before
+# step 2 refuses golden data of another shape. With -batch and no stdin, a failed sbt project load
+# ends the build instead of waiting at the retry prompt.
 $(DATA_H): $(WORKLOAD_PARAMS) $(DATAGEN_PY) $(DATAGEN_DEPS)
 	@set -e; \
 	mkdir -p "$(DATAGEN_CACHE_DIR)"; \

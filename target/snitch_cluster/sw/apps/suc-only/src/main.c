@@ -2,6 +2,8 @@
 // Not released under license. All rights reserved.
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
+//
+// SUC in isolation. See docs/dataflow/04_mamba_main.md "Phase and core isolation apps".
 
 #include "helper.c"
 #include "snax-simbacore-lib.h"
@@ -12,10 +14,8 @@ void set_streamer_suc_only(uint32_t ptr_z, uint32_t ptr_dt_in, uint32_t ptr_dt_w
 #ifdef VERBOSE
     printf("[%d cc] Setting up Streamer and SimbaCore for SUC only...\n", snrt_mcycle());
 #endif
-    // The regular (working) memory layout gives bank conflicts because the spatial stride of BC is 16 banks, so
-    // every two elements come from the same bank. We overwrite this here with an incorrect stride, just to verify
-    // utilization.
-    uint32_t ss_BC_test[] = {16};  // 2 banks (wrong, correct one is M2_R7_ss)
+    // Incorrect BC stride, to see the utilisation without the bank conflict
+    uint32_t ss_BC_test[] = {16};  // 2 banks. The correct stride is M2_R7_ss.
 
     set_streamer_csr(
 
@@ -24,10 +24,10 @@ void set_streamer_suc_only(uint32_t ptr_z, uint32_t ptr_dt_in, uint32_t ptr_dt_w
         (uint32_t)ptr_dt_in, M2_R2_ss, M2_R2_tb, M2_R2_ts, M2_R2_en,        // switchCore in
         (uint32_t)ptr_dt_weight_1, M2_R3_ss, M2_R3_tb, M2_R3_ts, M2_R3_en,  // switchCore weight
         (uint32_t)ptr_dt_bias, M2_R4_ss, M2_R4_tb, M2_R4_ts, M2_R4_en,      // switchCore bias
-        (uint32_t)ptr_dt_weight_2, M2_R5_ss, M2_R5_tb, M2_R5_ts, M2_R5_en,  // switchCore  matmul weight
-        (uint32_t)ptr_A, M2_R6_ss, M2_R6_tb, M2_R6_ts, M2_R6_en,            //  SUC A
+        (uint32_t)ptr_dt_weight_2, M2_R5_ss, M2_R5_tb, M2_R5_ts, M2_R5_en,  // switchCore matmul weight
+        (uint32_t)ptr_A, M2_R6_ss, M2_R6_tb, M2_R6_ts, M2_R6_en,            // SUC A
         (uint32_t)ptr_BC, ss_BC_test, M2_R7_tb, M2_R7_ts, M2_R7_en,         // SUC BC
-        (uint32_t)ptr_D, M2_R8_ss, M2_R8_tb, M2_R8_ts, M2_R8_en,            // SUC  D
+        (uint32_t)ptr_D, M2_R8_ss, M2_R8_tb, M2_R8_ts, M2_R8_en,            // SUC D
         (uint32_t)ptr_x, M2_R9_ss, M2_R9_tb, M2_R9_ts, M2_R9_en,            // SUC x
         (uint32_t)ptr_z, M2_R10_ss, M2_R10_tb, M2_R10_ts, M2_R10_en,        // SUC z = osCore out
         (uint32_t)ptr_y, M2_R11_ss, M2_R11_tb, M2_R11_ts, M2_R11_en,        // iscore in = SUC y
@@ -69,7 +69,7 @@ int main() {
 
     // Transfer data from L3 to L1 using DMA only
     if (snrt_is_dm_core()) {
-        snrt_dma_start_1d(ptr_z, M2_oscore_expected, M2_length_z);  // Directly load expected z
+        snrt_dma_start_1d(ptr_z, M2_oscore_expected, M2_length_z);  // the reference z
         snrt_dma_start_1d(ptr_dt_in, M2_dt_BC, M2_length_dt_BC);
         snrt_dma_start_1d(ptr_dt_weight_1, M2_dt_weight_1, M2_length_dt_weight_1);
         snrt_dma_start_1d(ptr_dt_weight_2, M2_dt_weight_2, M2_length_dt_weight_2);

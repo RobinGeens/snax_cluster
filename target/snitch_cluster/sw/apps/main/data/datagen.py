@@ -4,6 +4,8 @@
 # Not released under license. All rights reserved.
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
+#
+# Streamer programs and data of both phases. See docs/dataflow/04_mamba_main.md.
 
 import pathlib
 import sys
@@ -27,7 +29,7 @@ class DataGenerator(DataGeneratorBase):
         super().__init__(self.APP_NAME, **kwargs)
         self.phase1_scalars: dict[str, int] = {}
         self.phase2_scalars: dict[str, int] = {}
-        # bc_swizzle is python-only (the Scala generator ignores it): read it from params_in
+        # The Scala generator does not pass bc_swizzle on, so read it from params_in
         local_params_path = self.params_in_path(__file__)
         if local_params_path.exists():
             import hjson
@@ -39,7 +41,7 @@ class DataGenerator(DataGeneratorBase):
 
     @staticmethod
     def _swz(a: int) -> int:
-        """AGU XOR bank swizzle (docs/dataflow/22_agu_xor_swizzle.md): addr[7:5] ^= addr[10:8]."""
+        """AGU XOR bank swizzle: addr[7:5] ^= addr[10:8]."""
         return (a & ~0xE0) | ((((a >> 5) ^ (a >> 8)) & 0x7) << 5)
 
     def read_and_format_vector(self, mode_id, type, tensor_name):
@@ -50,8 +52,7 @@ class DataGenerator(DataGeneratorBase):
 
             data = self._read_data_int(f"M{mode_id}_{tensor_name}.bin")
             if self.bc_swizzle and mode_id == 1:
-                # P1 R13/W3 access iscore_out through the swizzle: pre-swizzle the bias init
-                # image so the plain 1-D DMA lands it at the swizzled addresses.
+                # Swizzle the bias, because a plain DMA copies it to the swizzled iscore_out
                 base = self._iscore_out_p1_addr
                 raw = b"".join(int(v).to_bytes(2, "little") for v in data)
                 out = bytearray(len(raw))
@@ -107,15 +108,12 @@ class DataGenerator(DataGeneratorBase):
         self.suc_serial_width_BC = self.kwargs["suc_serial_width_BC"]  # Streamer width is 2x this value!
         self.switchcore_width = self.kwargs["switchcore_width"]
         self.gemm_weight_width = self.kwargs["gemm_weight_width"]
-        # BC bank-conflict padding geometry, shared by both phases: `bc_pad_banks` banks of zeros are
-        # appended after each bank-transpose matrix in dt_BC. 0 = disabled.
-        # See chisel-ssm docs/memory_layouts/05_xproj_format.md §5.5.
+        # Banks of padding per BC matrix, 0 disables it
         self.bc_pad_banks = self.kwargs.get("bc_pad_banks", 0)
         self.bc_pad_bytes = self.bc_pad_banks * BANK_BYTES
         self.bc_matrix_bytes = self.seqLenUnroll * BANK_BYTES  # one bank-transpose matrix
         self.bc_matrix_stride = self.bc_matrix_bytes + self.bc_pad_bytes
-        # Alternative BC bank-conflict fix at zero footprint: AGU XOR swizzle on the dt_BC
-        # producers/consumers (P1 W3/R13, P2 R7/R2). Mutually exclusive with the padding.
+        # AGU XOR swizzle of dt_BC, the alternative to the padding
         self.bc_swizzle = int(self.kwargs.get("bc_swizzle", 0))
         assert not (self.bc_swizzle and self.bc_pad_banks), "bc_swizzle and bc_pad_banks are mutually exclusive"
         self.weight_downsize_factor = self.gemm_weight_width / (self.dInnerUnroll * FP8)  # >= 1
@@ -126,19 +124,10 @@ class DataGenerator(DataGeneratorBase):
         assert self.downsized_xProjDim * self.gemm_weight_width == self.xProjDim * (self.dInnerUnroll * FP8)
 
     def get_safe_to_start_delay(self):
-        """In Phase2, the SU core reads the OS core output from memory, in a different order. The program must ensure
-        that when the SU core streamer starts, all memory contents will be valid by the time they are read. The
-        safe-to-start time depends on (seqLen, dModel, dInner), as the relative throughput of the OS and SU cores
-        changes. The same is true for the SU core output to IS core input.
-
-        This function returns after how many OS core tiles the SU core can start, and after SU core output elements the
-        IS core can start. Both values can be compared to the CSR registers directly.
-        The safe-to-start time is computed as: (time to complete one window) * max(throughput ratio, 1)
-        """
-        # The differences in throughput will be non-ideal due to bank contention
+        """Start counts of R10 (in osCore tiles) and R11 (in SUC output elements)."""
+        # Margin for bank contention
         MARGIN = 0.2  # 20%
-        # For GEMM, we compare to the tile count, not the element or cycle count (this is what the CSR is counting)
-        # OS core and IS core have same throughput
+        # The osCore and isCore have the same throughput
         gemm_cycles_per_tile = self.dModel
         gemm_total_nb_tiles = (self.seqLen // self.seqLenUnroll) * (self.dInner // self.dInnerUnroll)
         gemm_cycles = gemm_total_nb_tiles * gemm_cycles_per_tile
@@ -152,11 +141,11 @@ class DataGenerator(DataGeneratorBase):
         gemm_window_cnt = self.seqLen // self.seqLenUnroll  # expressed in OS core tiles
         suc_window_cnt = self.seqLen * self.dInnerUnroll  # expressed in SUC output elements
 
-        # We align the end times of GeMM and SUC core (t_gemm = suc_delta + t_suc)
+        # Lead that lets GEMM and SUC end together (t_gemm = suc_delta + t_suc)
         suc_delta = (gemm_cycles - suc_cycles) / gemm_cycles_per_tile  # [tiles]
         iscore_delta = (suc_cycles - gemm_cycles) / suc_cycles_per_element  # [elements]
 
-        # Absolute minimum is the number of Gemm tiles. Add margin
+        # At least one window, plus the margin
         suc_safe_to_start = math.ceil(max(gemm_window_cnt, suc_delta) * (1 + MARGIN))  # [tiles]
         iscore_safe_to_start = math.ceil(max(suc_window_cnt, iscore_delta) * (1 + MARGIN))  # [elements]
 
@@ -178,10 +167,7 @@ class DataGenerator(DataGeneratorBase):
         assert f"M{mode_id}_PHASE1" in self.kwargs, "verify mode_id"
         assert self.switchcore_width == BANKWIDTH
 
-        # BC bank-conflict fix: split the W3/R13 inner loop into (cycles-per-matrix, matrices) with a
-        # padded matrix stride so the IS-core writes the gapped dt_BC layout on-chip. R13 reads the
-        # zero bias init back at the same addresses. See chisel-ssm docs/memory_layouts/05_xproj_format.md
-        # §5.5. bc_pad_banks == 0 reproduces the original loops.
+        # Loop over the BC matrices, to step over their padding
         psum_cycle_bytes = self.seqLenUnroll * BF16 // 8  # W3/R13 inner stride (one spatial beat)
         psum_cycles_per_matrix = self.bc_matrix_bytes // psum_cycle_bytes
         n_psum_matrices = ((self.seqLen // self.seqLenUnroll) * self.xProjDim) // psum_cycles_per_matrix
@@ -233,9 +219,7 @@ class DataGenerator(DataGeneratorBase):
                 ],
             ),
             "R13": (  # isCore psum
-                # First inject zeros, then (K-1) times the full output matrix
-                # The initial values (C) can be at the same addresses as the output matrix.
-                # Inner loop split into (cycles-per-matrix, matrices) to insert the BC bank pad.
+                # The bias, then K-1 times the partial sums from the same addresses
                 [
                     psum_cycles_per_matrix,  # beats within one bank-transpose matrix
                     n_psum_matrices,  # matrices in one output buffer
@@ -253,7 +237,7 @@ class DataGenerator(DataGeneratorBase):
                 [self.seqLen * self.dInner * FP8 // BANKWIDTH],
                 [BANK_BYTES],
             ),
-            "W3": (  # isCore output: EXACTLY the same as psum reader R13
+            "W3": (  # isCore output, same program as R13
                 [
                     psum_cycles_per_matrix,
                     n_psum_matrices,
@@ -276,20 +260,19 @@ class DataGenerator(DataGeneratorBase):
             ("conv_bias", self.dInner * FP8 // 8),
             ("conv_out", self.seqLen * self.dInner * FP8 // 8),
             ("iscore_weight", self.dInner * self.xProjDim * FP8 // 8),
-            # Reserve space for BF16 psums. On the final iteration, only first half will contain valid data
+            # BF16 psums. The final FP8 output only fills the first half
             ("iscore_out", iscore_out_bytes),
         ]
         lengths, deltas = self._collect_lengths_and_deltas(specs)
         if self.bc_swizzle:
-            # The swizzle permutes within absolute 256 B rows: iscore_out must be row-aligned
-            # (main.c aligns the TCDM base to 2 KiB) and span a whole number of rows.
+            # The swizzle permutes within 256 B rows, so iscore_out has to start and end on one
             deltas["addr_iscore_out"] = -(-deltas["addr_iscore_out"] // 256) * 256
             assert lengths["length_iscore_out"] % 256 == 0
         self._iscore_out_p1_addr = deltas["addr_iscore_out"]
         scalars = {**lengths, **deltas}
         self.phase1_scalars = scalars.copy()
 
-        # Sampled outputs plus full tensor payloads.
+        # Sampled outputs
         tests = {"conv_out": self.seqLen * self.dInner, "iscore_out": self.seqLen * self.xProjDim}
 
         test_data = {
@@ -318,9 +301,7 @@ class DataGenerator(DataGeneratorBase):
         assert self.dtRank * FP8 % self.switchcore_width == 0, "dtRank must be divisible by switchCore elem/cc in"
         assert self.switchcore_width == BANKWIDTH, "switchcore_width must match bank width"
 
-        # BC bank-conflict fix: dt_BC gets padding after every bank-transpose matrix (dt included),
-        # widening the per-window stride, dt->BC offset and the R7/R2 matrix strides.
-        # See chisel-ssm docs/memory_layouts/05_xproj_format.md §5.5. bc_pad_banks == 0 reproduces the original.
+        # Every matrix of dt_BC is padded, dt included
         n_window_matrices = self.xProjDim * FP8 // BANKWIDTH  # all (dt+BC) matrices per window
         n_dt_matrices = self.dtRank * FP8 // BANKWIDTH  # dt matrices in front of BC
         dt_bc_window_bytes = self.seqLenUnroll * self.xProjDim * FP8 // 8 + n_window_matrices * self.bc_pad_bytes
@@ -334,7 +315,7 @@ class DataGenerator(DataGeneratorBase):
         oscore_parallel_width_d = self.seqLenUnroll * self.dInnerUnroll * FP8
         iscore_parallel_width_d = self.seqLenUnroll * self.dInnerUnroll * FP8
 
-        # Reads out a layout that is stored in convFormat, in SUC format ordering
+        # Read a ConvFormat tensor in SUCFormat order
         bounds_conv_to_suc = [
             (self.convUnroll * self.seqLenUnroll) // (BANKWIDTH // FP8),  # subTileSize / (elem per transfer)
             self.seqLen // self.seqLenUnroll,  # tiles per window
@@ -414,22 +395,20 @@ class DataGenerator(DataGeneratorBase):
             ),
             "R7": (  # SUC BC. Packed together with dt
                 [
-                    (2 * self.dState * FP8) // (2 * self.suc_serial_width_BC),  #
+                    (2 * self.dState * FP8) // (2 * self.suc_serial_width_BC),
                     self.seqLenUnroll,
                     self.seqLen // self.seqLenUnroll,
                     self.dInner // self.delaySU,  # Irrelevant dimension
                 ],
                 [
-                    # innermost loop steps over chunk-pairs; one chunk-pair spans (spatial) matrices
+                    # One chunk-pair, in whole (padded) matrices
                     ((2 * self.suc_serial_width_BC // 8) * self.seqLenUnroll // self.bc_matrix_bytes)
                     * self.bc_matrix_stride,
                     BANK_BYTES,
                     dt_bc_window_bytes,
                     0,
                 ],
-                # Spatial stride = one (padded) bank-transpose matrix. process_spatial_stride expands
-                # this to [matrix, 2*matrix] for R7's [2,2] spatial loop. With bc_pad_banks a multiple
-                # of 4, the 4 per-cycle banks no longer alias (was seqLenUnroll*BANK_BYTES = conflict).
+                # Spatial stride: one (padded) matrix
                 self.bc_matrix_stride,
             ),
             "R8": (  # SUC D
@@ -459,8 +438,7 @@ class DataGenerator(DataGeneratorBase):
                 ],
             ),
             "R13": (  # isCore psum
-                # First inject zeros, then (K-1) times the full output matrix
-                # The initial values (C) can be at the same addresses as the output matrix
+                # The bias, then K-1 times the partial sums from the same addresses
                 [
                     (self.seqLen // self.seqLenUnroll) * self.dModel,  # one output matrix
                     self.dInner // self.dInnerUnroll,  # complete reduction dimension (K)
@@ -482,7 +460,7 @@ class DataGenerator(DataGeneratorBase):
                 bounds_conv_to_suc,
                 strides_conv_to_suc,
             ),
-            "W3": (  # isCore output: EXACTLY the same as psum reader R13
+            "W3": (  # isCore output, same program as R13
                 [
                     (self.seqLen // self.seqLenUnroll) * self.dModel,
                     self.dInner // self.dInnerUnroll,

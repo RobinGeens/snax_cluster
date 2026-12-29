@@ -11,6 +11,6 @@ struct Scheduler {
 
     explicit Scheduler(Machine& mac) : m(mac) {}
 
-    // Run until both harts halt (exit) or a deadlock/cap is hit.
+    // Run until the program exits, deadlocks or reaches the cap.
     void run();
 };

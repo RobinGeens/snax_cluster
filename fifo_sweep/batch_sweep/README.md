@@ -2,9 +2,10 @@
 
 Produces `../fifo_sweep_summary_batch_pareto.txt`: the cost-vs-weighted-batch-latency
 Pareto front over per-port FIFO depths (cost = Σ depth × channels), plus always-included
-reference rows (current config, the vsim-validated recommendation, salvage variants).
-Evaluator is memsim with the `MEMSIM_STREAMER_DEPTHS` override; deltas are measured on the
-SimbaCore counter and overlaid on the vsim wall-clock baselines from `report.json`.
+reference rows (current config, the recommendation, salvage variants).
+Evaluator is memsim with the `MEMSIM_STREAMER_DEPTHS` override; deltas are taken on the
+SimbaCore counter and overlaid on the vsim wall-clock baselines from `report.json`. A row weighs
+`mult · n_layer · model_mix`, from `weights.json`.
 
 ## Files
 
@@ -28,20 +29,10 @@ python3 build_rows.py     # after editing MULT_NL, or on a fresh checkout
 python3 make_report.py
 ```
 
-## Model quality and validation
-
-memsim-vs-vsim SimbaCore drift at current depths: scans −0.1…−2.2 % (SUC C/D −7…−11 %,
-offset-calibrated), p2-carry +1.2 %, dgcf +8.5 %, einfft +1…+5 %, fft −3 %, P1 +4 %.
-
-RTL spot-checks (full rebuild + vsim, same ELFs as the baselines):
-- cost-123 `8,3,3,1,1,1,1,4,1,1,4,2,6,4 | 4,1,3,4`: cycle-identical on einfft-dcf-B (22287),
-  dgcf-P2-in-D (103258) and fft-3way-C (42502); main-D +0.13 %. ≈3.7k FFs saved
-  (reader ≈147 FF/cost-point, writer ≈83).
-- cost-104 (thin R0=2/R1=2/W0=1): FALSIFIED — einfft-dcf +75 %, dgcf +5.2 % where the
-  model predicts ~0 (concurrent dual-GEMM + DMA is model-blind on those ports).
-
 ## Caveats
 
-Rows noted `model-optimistic` thin R0/R1/W0 below current — do not adopt without a vsim
-check. R7 < 4 is not evaluable (model refresh-window limitation). Re-run the safe-to-start
-sweep for whichever config is adopted.
+- Rows marked `model-optimistic` make R0, R1 or W0 shallower than the current config, and R7 cannot be
+  evaluated below 4 entries: see the [known gaps of memsim](../../target/snitch_cluster/sim/docs/memsim.md#known-gaps).
+  Check such a config in vsim before adopting it.
+- Rerun the [safe-to-start sweep](../../target/snitch_cluster/sim/docs/memsim.md#safe-to-start-sweep) for the config
+  that is adopted.

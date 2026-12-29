@@ -4,7 +4,7 @@
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
 // EinFFT MLP with the four matmuls of a branch in one bank-conflict-free IS_OSGEMM launch.
-// See docs/dataflow/06_einfft_mlp.md and docs/dataflow/20_double_gemm_conflict_free.md.
+// See docs/dataflow/20_double_gemm_conflict_free.md.
 
 #include "data.h"
 #include "snax-simbacore-lib.h"
@@ -38,11 +38,7 @@ static inline void dma_scatter_w(void* dst_skip, const void* src_contig) {
     snrt_dma_start_2d(dst_skip, src_contig, M3_w_block, 2 * SB, M3_w_block, M3_length_w_branch / M3_w_block);
 }
 
-// Streamer programs latch at START and are written while the previous launch runs;
-// the SimbaCore mode/shape CSRs are read live, so they are written right before START.
-
-// SimbaCore starts first: it must hold the new mode before the readers deliver their first beat.
-// Combined OS+IS GEMM launch (R11 is a delayed streamer and needs its own start pulse).
+// Start of a combined OS+IS GEMM launch: SimbaCore first, then the streamers and the delayed R11
 static inline void gemm_start(void) {
     _set_simbacore_start();
     _set_streamer_start();
@@ -78,7 +74,7 @@ int main(void) {
     }
     snrt_cluster_hw_barrier();
 
-    // Per-iteration L3 sources/sinks, indexed [layer]. The DM core offsets each by branch.
+    // L3 sources and sinks per layer
     uint8_t* x_re_l3[2]    = {M3_x_real, M3_x_2_real};
     uint8_t* x_im_l3[2]    = {M3_x_imag, M3_x_2_imag};
     uint8_t* x_re_cv_l3[2] = {M3_x_real_conv, M3_x_2_real_conv};
@@ -90,9 +86,8 @@ int main(void) {
     uint16_t* b_re_l3[2]   = {M3_bias_1_real_mini, M3_bias_2_real_mini};
     uint16_t* b_im_l3[2]   = {M3_bias_1_imag_full, M3_bias_2_imag_full};
 
-    // Two overlapped skip heaps (OS half in banks 0-15, IS half in banks 16-31) and a contiguous SIMD region.
-    // The streamers walk [x_re | x_im], [W_re | W_im] and [rr | ii] (OS) and [x_re_cv | x_im_cv],
-    // [W_im_is | W_re_is] (IS) as one buffer each, so the pairs are adjacent.
+    // Two overlapping skip-128 heaps (OS low halves, IS high halves), then the contiguous SIMD buffers.
+    // The pairs that a streamer walks as one buffer are adjacent.
     uint32_t os_base = ((uint32_t)snrt_l1_next() + 255u) & ~255u;
     uint8_t* p       = (uint8_t*)os_base;
     uint8_t *ptr_x[2], *ptr_w[2];
@@ -161,10 +156,7 @@ int main(void) {
         CFG_GEMM(0);
     }
 
-    // Software-pipelined: iteration i in [0, NB_ITERS + NB_STAGES - 1).
-    //   transfer_in  iteration i    (DM core)   -> buf i%2
-    //   compute      iteration i-1  (core 0)    -> buf (i-1)%2
-    //   transfer_out iteration i-2  (DM core)   -> buf (i-2)%2
+    // Iteration i: load i (DM core), compute i-1 (core 0), spill i-2 (DM core)
     for (uint32_t i = 0; i < NB_ITERS + NB_STAGES - 1; i++) {
         // ---- Stage 1: DMA inputs for iteration i (skip-128 scatter) + seed psum P ----
         if (i < NB_ITERS && snrt_is_dm_core()) {
@@ -178,7 +170,7 @@ int main(void) {
             dma_scatter_w(ptr_w[buf] + W_BYTES, w_im_l3[layer] + wo);
             dma_scatter_w(ptr_w_is[buf], w_im_is_l3[layer] + wo);
             dma_scatter_w(ptr_w_is[buf] + W_BYTES, w_re_is_l3[layer] + wo);
-            // Real bias stays contiguous (read by the single-array SIMD fuse).
+            // The real bias is contiguous
             snrt_dma_start_1d((uint8_t*)ptr_b_re[buf], (uint8_t*)(b_re_l3[layer]) + b * M3_length_bias_mini_branch,
                               M3_length_bias_mini_branch);
             // Seed psum P = b_im; the IS core accumulates ri + ir on top.
@@ -195,8 +187,8 @@ int main(void) {
 
             write_csr(MODE, M3_IS_OSGEMM_NO_REQUANT);
             gemm_start();
-            // ============ REAL fuse (2 launches): out_re = ReLU?(widen(fp8(rr - ii)) + b_re) ============
-            // pass1': FP8 SUB + requant: rr - ii -> bf16_a (rr/ii live skip-128 in the OS half).
+            // ============ Real fuse (2 launches): out_re = ReLU?(widen(fp8(rr - ii)) + b_re) ============
+            // pass1': FP8 SUB + requant: rr - ii -> bf16_a
             set_simd_streamer_csr((uint32_t)ptr_rr, M3_R7_widen_ss, M3_R7_widen_tb, M3_R7_widen_ts,
                                   (uint32_t)ptr_ii, M3_R13_fp8_skip_ss, M3_R13_fp8_skip_tb, M3_R13_fp8_skip_ts,
                                   (uint32_t)ptr_bf16_a, M3_W3_widen_ss, M3_W3_widen_tb, M3_W3_widen_ts);
@@ -214,10 +206,7 @@ int main(void) {
 
             write_csr(MODE, add_bias_mode);
             simd_pulse();
-            // ============ IMAG fuse: out_im = ReLU?(P) narrowed to FP8 ============
-            // The add (ri+ir) and bias were folded into the IS-core psum P, so only the
-            // ReLU + BF16->FP8 narrow remains. P lives skip-128 in the IS half (R7_bf16_skip);
-            // out_im is contiguous.
+            // ============ Imag fuse: out_im = ReLU?(P) narrowed to FP8 ============
             set_simd_streamer_no_b((uint32_t)ptr_P[buf], M3_R7_bf16_skip_ss, M3_R7_bf16_skip_tb, M3_R7_bf16_skip_ts,
                                    (uint32_t)out_im, M3_W3_fp8_ss, M3_W3_fp8_tb, M3_W3_fp8_ts);
             wait_busy();

@@ -3,10 +3,7 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// 3-way partitioned EinFFT (L = L1 * L2 * L3). See docs/dataflow/05_fft.md §5.3
-// for the 5-stage pipeline, streamer wiring, and the no-software-reorder trick
-// (datagen emits inputs in a byte layout so each SIMD-NOOP output is directly
-// consumable by the next partition's R12).
+// Un-tiled 3-way partitioned FFT (L = L1 * L2 * L3). See docs/dataflow/05_fft.md.
 
 #include "../data/data.h"
 #include "snax-simbacore-lib.h"
@@ -83,9 +80,6 @@ int test() {
     }
     if (snrt_global_core_idx() == 0) {
         // ===== Step 3: partition 2 ====================================
-        // ISGEMM_SQ_TRANSPOSE: the IS-core output goes through the bank transposer
-        // (FP8, banked), so the downstream SIMD CMul step 4 can read it via the
-        // banked port.
         set_isgemm_streamer_csr((uint32_t)ptr_weight2, M6_R11_3_ss, M6_R11_3_tb, M6_R11_3_ts,
                                 (uint32_t)ptr_hadamard1_packed, M6_R12_3_ss, M6_R12_3_tb, M6_R12_3_ts,
                                 (uint32_t)ptr_partition2_out, M6_W3_3_ss, M6_W3_3_tb, M6_W3_3_ts);
@@ -115,9 +109,6 @@ int test() {
 
     if (snrt_global_core_idx() == 0) {
         // ===== Step 5: partition 3 ====================================
-        // Reads `hadamard2_packed` directly: with `buildStackedInput_L3_3way`'s col
-        // layout (d outer, k1 middle, k2 inner) matching the natural chunk order of
-        // the SIMD-NOOP deinterleave output, no inter-stage reorder is needed.
         set_isgemm_streamer_csr((uint32_t)ptr_weight3, M6_R11_5_ss, M6_R11_5_tb, M6_R11_5_ts,
                                 (uint32_t)ptr_hadamard2_packed, M6_R12_5_ss, M6_R12_5_tb, M6_R12_5_ts,
                                 (uint32_t)ptr_partition3_out, M6_W3_5_ss, M6_W3_5_tb, M6_W3_5_ts);

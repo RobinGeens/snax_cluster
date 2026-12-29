@@ -3,16 +3,8 @@
 # Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
-# Standalone L1 TCDM memory model for the `einfft-tiled` app.
-#
-# 2-layer complex EinFFT MLP with 4 branches. Per (layer, branch):
-#   DMA x_re, x_im, bias_re_bcast, bias_im_bcast into TCDM.
-#   Weight tiles ping-ponged (W_re, W_im × 2).
-#   4 OSGEMM scratch buffers (rr, ii, ri, ir) at FULL per-branch size.
-#   1 BF16 staging buffer for the SIMD fuse.
-#   Output re/im DMA'd out to L3.
-#
-# Only ONE branch is resident at a time — peak = per-branch footprint.
+# Standalone L1 TCDM memory model for the `einfft-tiled` app: the buffers of one (layer, branch).
+# See docs/dataflow/06_einfft_mlp.md.
 
 import os
 import sys
@@ -47,16 +39,15 @@ def build_report(params: dict) -> MemoryReport:
     len_x_branch = L * dPerB * FP8 // 8
     len_w_branch = dPerB * dPerB * FP8 // 8
     len_w_branch_tile = len_w_branch // nb_tiles
-    # Per-tile sizes — the fuse now runs one N-tile at a time, so scratch /
-    # BF16 staging / output only need to hold a single tile (L × dPerB_t).
+    # Scratch, BF16 staging and output hold one tile
     len_d_tile = L * dPerB_t * FP8 // 8
     len_bf16 = L * dPerB_t * BF16 // 8
-    # Mini-expanded bias (conv-walk order), FULL per branch, double-buffered.
+    # Expanded bias of one branch, double-buffered
     len_bias_mini_branch = (dPerB // Nu) * (L // Mu) * (Nu // cu) * 16 * BF16 // 8
     len_bias_cmp_branch = (dPerB // Nu) * (Nu // cu) * 16 * BF16 // 8  # L3 form: one row per d3 block
 
     bufs = [
-        # Inputs (FULL per branch: x is reused by every N-tile)
+        # Inputs of one branch
         ("x_re_b",          len_x_branch),
         ("x_im_b",          len_x_branch),
         ("bias_re_mini[0]", len_bias_mini_branch),
@@ -65,7 +56,7 @@ def build_report(params: dict) -> MemoryReport:
         ("bias_im_mini[1]", len_bias_mini_branch),
         ("bias_re_rows", len_bias_cmp_branch),
         ("bias_im_rows", len_bias_cmp_branch),
-        # Outputs (TILE, ping-pong for DMA overlap)
+        # Output tiles, ping-pong
         ("out_re_pp[0]",    len_d_tile),
         ("out_re_pp[1]",    len_d_tile),
         ("out_im_pp[0]",    len_d_tile),

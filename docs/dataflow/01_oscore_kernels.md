@@ -1,20 +1,6 @@
 # 1. OS-core kernels: `osgemm` and `osgemm-tiled`
 
-> **All pages:**
-> [README](README.md) ·
-> **1. OS-core kernels (this page)** ·
-> [2. IS-core kernels](02_iscore_kernels.md) ·
-> [3. SIMD / RMSNorm kernels](03_simd_kernels.md) ·
-> [4. Mamba main](04_mamba_main.md) ·
-> [5. FFT family](05_fft.md) ·
-> [6. EinFFT MLP](06_einfft_mlp.md) ·
-> [7. VMamba SS2D](07_vmamba.md) ·
-> [8. Performance optimization](08_performance_optimization.md) ·
-> [9. Async tiling](09_async_tiling.md) ·
-> [12. SUC async](12_suc_async.md) ·
-> [14. RMSNorm tiled](14_rmsnorm_tiled.md) ·
-> [20. Bank-conflict-free double GEMM](20_double_gemm_conflict_free.md) ·
-> [21. Conv downsample (im2col GEMM)](21_conv_downsample.md)
+> [All dataflow pages](README.md)
 
 > Byte layouts of A, B, D: [memory_layouts/02](../../../chisel-ssm/docs/memory_layouts/02_gemm_layouts.md).
 
@@ -44,8 +30,6 @@ energy counterpart of the GEMM programs that are tuned for latency:
 - all three are called on a few tokens at a time, so they reload the whole weight matrix from L3 on
   every call.
 
-The batch runs of this app fill the `Latency_energy` tab of the evaluation sheet.
-
 ### Schedule
 
 One call is `nb_l_tiles` activation chunks (along `M`) times `nb_tiles` weight tiles (along `N`),
@@ -66,7 +50,7 @@ A streamed operand with a single chunk or tile is loaded once and kept, so with
 rejects a single streamed part with several resident ones (the resident buffer would be reloaded
 before every launch); swap `a_stationary` instead.
 
-The [multi-stage pipeline](README.md#recurring-patterns) runs over the launches in loop order
+The [three-stage pipeline](08_performance_optimization.md#41-three-stage-pipelined-loop) runs over the launches in loop order
 (iteration `i`):
 
 ```
@@ -74,19 +58,14 @@ DMA in the streamed operand of launch i | compute launch i-1 | DMA D of launch i
 ```
 
 A new resident chunk or tile is loaded after the last launch that reads the old one. These loads are
-the call's only stalls (about 6 kcc for a 384 KiB weight tile).
+the call's only stalls.
 
 ### TCDM layout
 
 `[ resident | streamed 0 | streamed 1 | D 0 | D 1 ]`, every buffer 64 B aligned, sized for the
-largest chunk and tile. Layouts:
-
-- `A` chunk: `[M-block][K][16]`;
-- `B` tile: `[N-block][K][24]`;
-- `D`: `[N-block][M-block][16 × 24]`.
-
-Each `D` tile is written to its place in the call's `D` in L3 with one 2-D DMA (one row of
-`chunk_blocks` tiles per `N`-block).
+largest chunk and tile. An `A` chunk is a contiguous run of `M`-blocks and a `B` tile a contiguous
+run of `N`-blocks, so each loads with one 1-D DMA. A `D` tile is strided in the call's `D`: one 2-D
+DMA writes it to L3, one row of `chunk_blocks` output tiles per `N`-block.
 
 ### Choosing the parameters
 
@@ -104,14 +83,3 @@ This is the count that memsim reports with `MEMSIM_L3_BYTES=1`.
 A layer with more tokens than one call holds is run as `J` calls on `dim0 = tokens / J`. A
 weight-stationary run over the whole layer would read `B` only once, so the energy model counts the
 weights once per layer, not once per call.
-
-### Verified
-
-vsim, 25 sampled outputs each, 0 errors; memsim L3 bytes equal the memory model:
-
-| Params (`dim0/dim1/dim2`, `nb_tiles`/`nb_l_tiles`, order) | Simbacore cc | TCDM peak | L3 read / write |
-| --- | ---: | ---: | ---: |
-| 48/64/168, 3/1, activation | 1,443 | 19 KiB | 13,824 / 8,064 B |
-| 64/56/192, 3/3, weight | 1,961 | 12 KiB | 21,504 / 12,288 B |
-| 32/2048/528, 3/2, weight | 93,339 | 454 KiB | 1,277,952 / 16,896 B |
-| 80/384/264, 1/1, weight | 21,842 | 150 KiB | 132,096 / 21,120 B |

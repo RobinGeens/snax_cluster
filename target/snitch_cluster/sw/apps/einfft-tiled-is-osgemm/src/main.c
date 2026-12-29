@@ -3,11 +3,7 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// Dual-core EinFFT MLP: the four per-side matmuls run as two IS_OSGEMM calls,
-// keeping the OS-core (real side: rr, ii -> FP8 ConvFormat) and IS-core
-// (imag side: ri, ir -> BF16 flattenCD) busy in parallel. The real fuse is
-// einfft's ConvFormat chain; the imag fuse is a shorter BF16 chain (no widen).
-// No N-tiling (the IS_OSGEMM shared CSRs couple OS-N and IS-K).
+// EinFFT MLP on both GEMM cores: the real side on the OS-core, the imaginary side on the IS-core.
 // See docs/dataflow/06_einfft_mlp.md.
 
 #include "data.h"
@@ -15,8 +11,7 @@
 
 #define _ALIGN64(p) ((uint8_t*)(((uintptr_t)(p) + 63u) & ~(uintptr_t)63u))
 
-// One combined OS+IS GEMM launch. Both cores compute their own matmul in
-// parallel; bases are rebound by the caller between launches.
+// One IS_OSGEMM launch
 static inline void run_iosgemm(void) {
     write_csr(MODE, M3_IS_OSGEMM_NO_REQUANT);
     start_simbacore_and_streamers(0, 0, M3_R11_en, 0);
@@ -51,7 +46,7 @@ int main(void) {
 
     void* tcdm = snrt_l1_next();
 
-    // ---- TCDM layout (all FULL per branch; L3-staged per (layer, branch)) ----
+    // ---- TCDM layout (buffers of one branch) ----
     uint8_t* p           = (uint8_t*)tcdm;
     uint8_t* ptr_x_re    = p;
     p                    = _ALIGN64(p + M3_length_x_branch);  // OS A (flatA)
@@ -73,7 +68,7 @@ int main(void) {
     p                    = _ALIGN64(p + M3_length_d);  // OS scratch (ConvFormat FP8)
     uint8_t* ptr_ii      = p;
     p                    = _ALIGN64(p + M3_length_d);
-    // IS psum: seeded with b_im, then accumulates ri (call A) and ir (call B). BF16.
+    // IS psum (BF16): b_im + ri + ir
     uint8_t* ptr_P       = p;
     p                    = _ALIGN64(p + M3_length_cd);
     uint16_t* ptr_bf16_a = (uint16_t*)p;
@@ -125,7 +120,7 @@ int main(void) {
                 snrt_dma_start_1d(ptr_w_im_is, w_im_is_l3 + b * M3_length_w_branch, M3_length_w_branch);
                 snrt_dma_start_1d((uint8_t*)ptr_b_re, (uint8_t*)(b_re_l3) + b * M3_length_bias_mini_branch,
                                   M3_length_bias_mini_branch);
-                // Seed psum P = b_im (IS-core C-input); call A/B accumulate ri/ir on top.
+                // P starts as b_im
                 snrt_dma_start_1d(ptr_P, (uint8_t*)(b_im_l3) + b * M3_length_bias_im_branch, M3_length_cd);
                 snrt_dma_wait_all();
             }
@@ -137,8 +132,7 @@ int main(void) {
                 // GEMM dims: OS K=dPerB, OS N = IS K = dPerB, IS N(dFinal)=dPerB.
                 set_simbacore_csr(M3_IS_OSGEMM_NO_REQUANT, seqLen, M3_dPerB, M3_dPerB, 1, M3_dPerB);
 
-                // Streamer setup for the combined GEMM (R0/R1/W0 OS, R11/R12/R13/W3 IS).
-                // Call A bases: OS rr = x_re @ W_re ; IS ri = x_re_cv @ W_im_is.
+                // Launch A: rr = x_re @ W_re on the OS-core, ri = x_re_cv @ W_im_is on the IS-core
                 set_streamer_csr((uint32_t)ptr_x_re, M3_R0_ss, M3_R0_tb, M3_R0_ts, M3_R0_en,         // R0
                                  (uint32_t)ptr_w_re, M3_R1_ss, M3_R1_tb, M3_R1_ts, M3_R1_en,         // R1
                                  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,         // R2..R5
@@ -154,17 +148,17 @@ int main(void) {
                 run_iosgemm();  // P = b_im + ri (= x_re @ W_im)
                 simbacore_cycles += read_simbacore_perf_counter();
 
-                // Call B bases: OS ii = x_im @ W_im ; IS ir = x_im_cv @ W_re_is, accumulating into P.
+                // Launch B: ii = x_im @ W_im on the OS-core, ir = x_im_cv @ W_re_is on the IS-core
                 write_csr(BASE_PTR_READER_0_LOW, (uint32_t)ptr_x_im);
                 write_csr(BASE_PTR_READER_1_LOW, (uint32_t)ptr_w_im);
                 write_csr(BASE_PTR_WRITER_0_LOW, (uint32_t)ptr_ii);
                 write_csr(BASE_PTR_READER_11_LOW, (uint32_t)ptr_x_im_cv);
                 write_csr(BASE_PTR_READER_12_LOW, (uint32_t)ptr_w_re_is);
-                // R13/W3 stay on P (psum read-modify-write).
+                // R13/W3 stay on P
                 run_iosgemm();  // P = b_im + ri + ir
                 simbacore_cycles += read_simbacore_perf_counter();
 
-                // ============ REAL fuse (2 launches): out_re = ReLU?(widen(fp8(rr - ii)) + b_re) ============
+                // ============ Real fuse (2 launches): out_re = ReLU?(widen(fp8(rr - ii)) + b_re) ============
                 // pass1': FP8 SUB + requant: rr - ii -> bf16_a
                 set_simbacore_csr(M3_SIMD_SUB_FP8_REQUANT, seqLen, M3_dPerB, M3_dPerB, 1, 1);
                 set_simd_streamer_csr((uint32_t)ptr_rr, M3_R7_widen_ss, M3_R7_widen_tb, M3_R7_widen_ts,
@@ -184,9 +178,7 @@ int main(void) {
                 while (read_csr(STREAMER_BUSY_CSR));
                 simbacore_cycles += read_simbacore_perf_counter();
 
-                // ============ IMAG fuse: out_im = ReLU?(P) narrowed to FP8 ============
-                // The add (ri+ir) and bias were folded into the IS-core psum P. Only the
-                // ReLU + BF16->FP8 narrow remains: one SIMD launch.
+                // ============ Imag fuse: out_im = ReLU?(P) narrowed to FP8 ============
                 set_simbacore_csr(M24_SIMD_NOOP_BF16_REQUANT, seqLen, M3_dPerB, M3_dPerB, 1, 1);
                 set_simd_streamer_no_b((uint32_t)ptr_P, M3_R7_bf16_ss, M3_R7_bf16_tb, M3_R7_bf16_ts,
                                        (uint32_t)ptr_out_im, M3_W3_fp8_ss, M3_W3_fp8_tb, M3_W3_fp8_ts);

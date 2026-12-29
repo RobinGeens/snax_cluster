@@ -237,8 +237,7 @@
                     dtRank: 24
                     nb_tiles: 4 // 8 not possible
                 }
-                // P2 out proj B (Simba-L IN) removed: p2-carry now fuses this output projection into its
-                // Phase B (K-tiled), so the P2 B p2-carry entry below computes the full P2.
+                // P2 out proj B (Simba-L IN) is part of the p2-carry run below
 
                 {  // FFT
                     name: fft D
@@ -270,7 +269,7 @@
             ]
         }
         {
-            // SUC-only, on-chip state carry, largest seqLen (dt is tiled per L-tile like BC, so it stays flat).
+            // SUC-only, largest seqLen
             app: suc-carry
             params: [
                 {
@@ -300,7 +299,7 @@
             ]
         }
         {
-            // SUC-only, on-chip state carry (replaces suc-async); full dInner per invocation (nb_tiles=1)
+            // SUC-only
             app: suc-carry
             params: [
                 // Sizes C
@@ -546,8 +545,7 @@
             ]
         }
         {
-            // Downsample (inter-stage patch-embed): a dense 3x3 stride-2 Conv2d, mapped as im2col GEMM
-            //   seqLen = L_out (= L_in / 4, stride 2)   dModel = K = 9 * C_in (3x3 kernel)   dInner = N = C_out
+            // Downsample convolutions: seqLen = L_out, dModel = 9 * C_in, dInner = C_out
             app: double-gemm-conflict-free
             params: [
                 // ImageNet
@@ -769,9 +767,7 @@
                     dtRank: 24
                     nb_tiles: 3
                 }
-                // P2 out proj B (Simba-S IN) removed: p2-carry now fuses this output projection (its Phase B,
-                // K-tiled). Note p2-carry runs it over the padded dInner=288 (vs 256 here); the extra channels
-                // are zero, so the result matches, at a few % more cycles.
+                // P2 out proj B (Simba-S IN) is part of the p2-carry run below, with dInner 256 -> 288
                 { // 64 -> 128 downsample
                     name: downsample A
                     model: Simba-S IN
@@ -809,13 +805,13 @@
         {
             app: double-gemm-conflict-free
             params: [
-                { // 320 -> 448 downsample, was conv-downsample (1.7x slower per token, snax vsim 11-25)
+                { // 320 -> 448 downsample
                     name: downsample C
                     model: Simba-S IN
                     force: false
                     seqLen: 16 // x1.53125
                     dModel: 2880 // = 9 * 320
-                    dInner: 456 // 448 -> mult of 24; 24-column tiles, the only width that fits (451.5 KiB)
+                    dInner: 456 // 448 -> mult of 24; 24-column tiles, the only width that fits
                     nb_tiles: 19
                 }
             ]
@@ -915,7 +911,7 @@
             ]
         }
         {
-            // SUC P2 in proj (layer B). "Cannot dissect" -> full-block dims. Now via p2-carry (state carry).
+            // SUC P2 in proj (layer B) with p2-carry. "Cannot dissect" -> full-block dims.
             app: p2-carry
             params: [
                 {
@@ -964,7 +960,7 @@
         {
             app: isgemm-tiled
             params: [
-                {  // stage-D DFT / IDFT as one GEMM: the DFT matrix times the tokens x channels data, unpadded (the stage's 49 tokens as 48, as main D, rms D and einfft D); Simba-B's fft D reuses it
+                {  // stage-D DFT / IDFT as one GEMM, as for Simba-S above (49 tokens as 48, as main D, rms D and einfft D); Simba-B's fft D reuses it
                     name: fft D
                     model: Simba-L IN
                     force: false
@@ -978,13 +974,13 @@
         {
             app: double-gemm-conflict-free
             params: [
-                { // 320 -> 512 downsample, was conv-downsample (1.7x slower per token, snax vsim 11-25)
+                { // 320 -> 512 downsample
                     name: downsample C
                     model: Simba-B IN
                     force: false
                     seqLen: 16 // x1.53125
                     dModel: 2880 // = 9 * 320
-                    dInner: 528 // 24-column tiles, the only width that fits (451.5 KiB)
+                    dInner: 528 // 24-column tiles, the only width that fits
                     nb_tiles: 22
                 }
             ]
@@ -2150,6 +2146,90 @@
                     bc_pad_banks: 0
                     bc_swizzle: 1
                     out_proj: 0
+                }
+                // Cityscapes: nb_tiles = channel slices
+                {
+                    name: P2 A
+                    model: Simba-L CS
+                    force: false
+                    seqLen: 32768 // x2
+                    dModel: 96
+                    dtRank: 24
+                    nb_tiles: 1
+                    nb_l_tiles: 128 // L_tile=256
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                    out_proj: 0
+                    bank_split: 1
+                }
+                {
+                    name: P2 B
+                    model: Simba-L CS
+                    force: false
+                    seqLen: 16384
+                    dModel: 192
+                    dtRank: 24
+                    nb_tiles: 2
+                    nb_l_tiles: 128 // L_tile=128
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                    out_proj: 0
+                    bank_split: 1
+                }
+                {
+                    name: P2 C
+                    model: Simba-L CS
+                    force: false
+                    seqLen: 4096
+                    dModel: 384
+                    dtRank: 24
+                    nb_tiles: 4
+                    nb_l_tiles: 32 // L_tile=128
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                    out_proj: 0
+                    bank_split: 2
+                }
+                {
+                    name: P2 A
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 32768 // x2
+                    dModel: 72 // 64 -> mult of 24
+                    dtRank: 24
+                    nb_tiles: 1
+                    nb_l_tiles: 128 // L_tile=256
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                    out_proj: 0
+                }
+                {
+                    name: P2 B
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 16384
+                    dModel: 144 // 128 -> mult of 24
+                    dtRank: 24
+                    nb_tiles: 2
+                    nb_l_tiles: 64 // L_tile=256
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                    out_proj: 0
+                    bank_split: 1
+                }
+                {
+                    name: P2 C
+                    model: Simba-S CS
+                    force: false
+                    seqLen: 4096
+                    dModel: 336 // 320 -> mult of 24
+                    dtRank: 24
+                    nb_tiles: 4
+                    nb_l_tiles: 32 // L_tile=128
+                    bc_pad_banks: 0
+                    bc_swizzle: 1
+                    out_proj: 0
+                    bank_split: 1
                 }
             ]
         }

@@ -5,15 +5,7 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# Datagen for the dual-core (OS + IS in parallel) 2-layer EinFFT MLP.
-# Dataflow + rationale: docs/dataflow/06_einfft_mlp.md.
-#
-# The four per-side matmuls run as two IS_OSGEMM kernel calls (both GEMM cores
-# busy each call):
-#   REAL side -> OS-core  (rr, ii) : FP8 ConvFormat, fused like einfft.
-#   IMAG side -> IS-core  (ri, ir) : raw BF16 flattenCD (NO_REQUANT), simpler fuse.
-# No N-tiling: the IS_OSGEMM shared CSRs make OS-N-tile == IS-K-tile, so the
-# matmuls run full (L, dPerB) @ (dPerB, dPerB).
+# EinFFT MLP on both GEMM cores. See docs/dataflow/06_einfft_mlp.md.
 
 import pathlib
 import sys
@@ -60,7 +52,7 @@ class DataGenerator(DataGeneratorBase):
     # Bias expansion helpers.
     # ------------------------------------------------------------------
     def _semi_expand_bias_conv(self, bias_flat, nBranches, dPerB, seqLen, Mu, Nu, conv_unroll):
-        """REAL-side bias: conv-walk semi-expanded (mirrors einfft-tiled)."""
+        """Bias of the real side, expanded in ConvFormat order."""
         repeat = 16 // conv_unroll
         groups_per_d3 = Nu // conv_unroll
         n_d3 = dPerB // Nu
@@ -95,9 +87,7 @@ class DataGenerator(DataGeneratorBase):
         assert dModel % nBranches == 0
         dPerB = dModel // nBranches
         assert dPerB % Nu == 0, f"dPerB ({dPerB}) must be a multiple of dInnerUnroll ({Nu})"
-        # M = seqLen/Mu must be >= 2: the folded imag fuse narrows the IS-core psum directly
-        # (no intermediate SIMD-written staging), and the single-seq-tile case (M=1) mis-orders
-        # that banked read-back. M>=2 (seqLen >= 2*seqLenUnroll) is verified correct.
+        # With a single block of 16 tokens the narrowing launch reads the psum in the wrong order
         assert seqLen >= 2 * Mu, (
             f"seqLen ({seqLen}) must be >= 2*seqLenUnroll ({2 * Mu}); M=1 breaks the folded imag narrow."
         )
@@ -117,7 +107,7 @@ class DataGenerator(DataGeneratorBase):
 
         M = seqLen // Mu
         K_os = dPerB
-        N_os = dPerB // Nu                       # full N (no tiling); requires >= 2
+        N_os = dPerB // Nu                       # output tiles
         assert N_os >= 2, f"OSGEMM needs N = dPerB/Nu = {N_os} >= 2; raise dModel"
         downsized_K = int(K_os / b_downsize_factor)
         assert downsized_K == K_os / b_downsize_factor
@@ -145,13 +135,12 @@ class DataGenerator(DataGeneratorBase):
         }
 
         # ============================ SIMD fuse (shared) ======================
-        # No tiling -> the fuse operates on the FULL L*dPerB per branch/side.
         n_elems = seqLen * dPerB
         assert n_elems % 32 == 0
         n_fp8_cycles  = n_elems // 32
         n_bf16_cycles = n_elems // 16
 
-        # REAL-side conv-walk bias R13 (4-dim, mirrors einfft full / N_t = N_os).
+        # R13 walk over the bias of the real side
         groups_per_d3 = Nu // conv_unroll
         group_bytes = 16 * BF16 // 8
         l2_count = seqLen // Mu
@@ -186,12 +175,8 @@ class DataGenerator(DataGeneratorBase):
         len_w   = nBranches * len_w_branch
         len_out = nBranches * len_out_branch
 
-        # TCDM footprint (per-branch resident, L3-staged) is modeled in
-        # memory_model.py and emitted via _run_memory_model().
-
         # ---- Biases -----------------------------------------------------------
-        # Real: conv-walk semi-expand here. Imag: chisel already emitted the
-        # pre-expanded bankTranspose(flattenCD) bias; just pass it through.
+        # The real bias is expanded here, the imag one comes expanded from the generator
         bias_names_re = ("bias_1_real", "bias_2_real")
         bias_re_mini = {}
         for name in bias_names_re:

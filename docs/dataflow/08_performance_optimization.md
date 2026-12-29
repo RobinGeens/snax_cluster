@@ -1,163 +1,105 @@
-# Performance optimization techniques for tiled Snitch+SimbaCore programs
+# 8. Performance optimization of tiled programs
 
-> **All pages:**
-> [README](README.md) ·
-> [1. OS-core kernels](01_oscore_kernels.md) ·
-> [2. IS-core kernels](02_iscore_kernels.md) ·
-> [3. SIMD / RMSNorm kernels](03_simd_kernels.md) ·
-> [4. Mamba main](04_mamba_main.md) ·
-> [5. FFT family](05_fft.md) ·
-> [6. EinFFT MLP](06_einfft_mlp.md) ·
-> [7. VMamba SS2D](07_vmamba.md) ·
-> **8. Performance optimization (this page)** ·
-> [9. Async tiling](09_async_tiling.md) ·
-> [12. SUC async](12_suc_async.md) ·
-> [14. RMSNorm tiled](14_rmsnorm_tiled.md) ·
-> [20. Bank-conflict-free double GEMM](20_double_gemm_conflict_free.md) ·
-> [21. Conv downsample (im2col GEMM)](21_conv_downsample.md)
+> [All dataflow pages](README.md)
 
-SW-level techniques for reducing Snitch elapsed time (wall-clock cycles) in
-tiled programs that pipeline DMA transfers with SimbaCore kernel invocations.
-
----
+Software techniques that reduce the Snitch elapsed time (wall clock) of tiled programs that
+pipeline DMA transfers with SimbaCore launches.
 
 ## 1. CSR preloading during busy-wait
 
-**Problem.**  Between two back-to-back kernel invocations the CPU must write new
-base-pointer CSRs, then assert START.  Each `write_csr` costs the SNAX offload
-latency through the SNAX interface.  With 5-12 base
-pointers per tile, these add up to dead cycles where the accelerator sits idle.
+**Problem.** Between two launches the CPU has to write the new base pointers and then assert
+START. Each `write_csr` pays the latency of the SNAX offload interface, and the accelerator
+idles meanwhile.
 
-**Technique.**  After asserting START, immediately de-assert the start signals
-and write the *next* tile's CSRs while the current tile is still computing.  The
-streamer AGU latches its configuration at the rising edge of START; subsequent
-CSR writes only update the register file and take effect on the next START.
+**Technique.** After START, de-assert the start signals and write the next launch's streamer
+CSRs while the current one computes. The streamers latch their configuration at the rising
+edge of START. Later writes only update the register file and take effect at the next START.
 
 ```c
 _set_streamer_start();              // latch current CSRs, begin compute
 _set_simbacore_start();
-write_csr(STREAMER_START_CSR, 0);   // de-assert (HW finishes current config)
+write_csr(STREAMER_START_CSR, 0);   // de-assert
 write_csr(SIMBACORE_START, 0);
 
-// --- overlapped with compute ---
-write_csr(BASE_PTR_READER_1_LOW, next_tile_ptr);   // updates register file only
+write_csr(BASE_PTR_READER_1_LOW, next_tile_ptr);   // updates the register file only
 write_csr(BASE_PTR_READER_3_LOW, next_tile_wgt);
 ...
-// --- end overlap ---
 
 while (read_csr(SIMBACORE_BUSY));      // poll for completion
 while (read_csr(STREAMER_BUSY_CSR));
 ```
 
-On the **next** tile the CPU just asserts START (2 writes) — zero base-pointer
-setup on the critical path.
+The next launch then only needs its START writes.
 
 **Rules.**
-- The first tile gets its CSRs from the initial `set_streamer_*()` call — no
-  preload from a previous iteration.
-- The tile before a configuration change (e.g. the last bulk tile before a
-  finalStep kernel) must NOT preload, because the next kernel rewrites all CSRs.
-- `MODE` (SimbaCore config): do NOT preload during compute.  The HW reads MODE
-  in real-time (e.g. to gate requant on the final K-step).  Always write MODE
-  before START.
-- Streamer base-pointer CSRs and temporal bounds/strides ARE safe to preload
-  (latched at START, not read continuously).
 
----
+- Base pointers and temporal bounds and strides of the streamers can be preloaded.
+- `MODE` and the shape CSRs of SimbaCore cannot. Write them right before START.
+- The first launch gets its CSRs from the initial `set_streamer_*()` call.
+- Do not preload before a launch whose setup rewrites all CSRs anyway.
 
-## 2. Printf removal from hot loops
+## 2. No printf in hot loops
 
-`printf` inside the tile loop costs ~2000+ hardware cycles per call (integer
-formatting + putc_buffer writes to L3).  This is often the single largest source
-of overhead.
+A `printf` formats its arguments on the Snitch and writes a buffer to L3, which is often the
+largest single overhead in a tile loop. Print phase messages and the final timing only, and keep
+per-tile prints behind `#ifdef VERBOSE`.
 
-Remove per-tile printf from the hot loop.  Print only phase-level messages and
-the final timing summary.  Keep per-tile printf behind `#ifdef VERBOSE` for
-debugging.
+## 3. Start and wait sequences
 
----
-
-## 3. Inline start/wait when delayed streamers are unused
-
-The library functions `start_simbacore_and_streamers()` and
-`wait_simbacore_and_streamer()` handle all streamers generically, including
-R10/R11 delayed start.  When delayed streamers are disabled (e.g. P1 kernels),
-the delay-gauge polling and DELAYED_START clear writes are wasted.
-
-Inline the start+wait for these kernels:
+`start_simbacore_and_streamers()` and `wait_simbacore_and_streamer()` handle all streamers,
+including the delayed start of R10 and R11. A launch without delayed readers can inline the
+sequence and skip the gauge polls and the two `DELAYED_START` clears:
 
 ```c
 _set_streamer_start();
 _set_simbacore_start();
 write_csr(STREAMER_START_CSR, 0);
 write_csr(SIMBACORE_START, 0);
-// skip DELAYED_START_READER_10/11 clear — they're disabled
 while (read_csr(SIMBACORE_BUSY));
 while (read_csr(STREAMER_BUSY_CSR));
 ```
 
-Saves 2 CSR writes (the two DELAYED_START clears), 0 poll loops per tile vs the
-library function.  Combine with CSR preloading (section 1) by inserting the
-preload writes between the de-assert and the BUSY poll.
+**The two START writes must execute back to back.** When the SimbaCore START lands several
+cycles after the streamer START, the launch never completes and `STREAMER_BUSY` stays high. An
+instruction fetch between the two is enough, which happens when the second write starts a new
+32-byte fetch line. `_set_streamer_start()` therefore aligns itself to 8 bytes, which keeps the
+pair inside one line.
 
-The two START writes must execute back to back: when the SimbaCore START lands
-several cycles after the streamer START (an instruction-fetch refill between
-the two, seen when the second write starts a new 32-byte fetch line), the launch
-never completes and `STREAMER_BUSY` stays high. `_set_streamer_start()` therefore
-aligns itself to 8 bytes, which keeps the pair inside one fetch line.
-
----
+**Blocking starts.** A start CSR fires on the write, and the write blocks until the unit is idle.
+A GEMM launch that follows another launch can therefore be
+`streamer start, core start, delayed-R11 start` behind a poll of the core only. A SIMD launch
+that starts the core before the streamer has to poll the streamer too.
 
 ## 4. DMA / compute overlap
 
 ### 4.1 Three-stage pipelined loop
 
-The standard tiled loop overlaps DMA with compute using a 3-stage pipeline
-and double-buffered TCDM slots:
-
 ```
-iter i:  DMA LOAD(i)  ||  COMPUTE(i-1)  ||  DMA SPILL(i-2)
-         ─────────────────────────────────────────────────────
+iter i:  DMA load(i)  ||  compute(i-1)  ||  DMA spill(i-2)
+         ─────────────────────────────────────────────────
                           hw_barrier
 ```
 
-The DMA core and compute core run their branches in parallel within each
-iteration; the hardware barrier at the end synchronizes them.  The pipeline
-needs `nb_tiles + 2` iterations (2 extra for fill and drain).
+The DM core and core 0 run their branches in parallel within an iteration, and the hardware
+barrier at the end synchronises them. The loop takes `nb_tiles + 2` iterations, two of them to
+fill and drain the pipeline. Without a spill it has two stages and `nb_tiles + 1` iterations. The
+streamers are configured once with the bounds of a tile, and only the base pointers move.
 
 ### 4.2 Ping-pong buffer sizing
 
-Each tiled tensor needs two TCDM slots (buf[0], buf[1]).  The DMA loads into
-`buf[i % 2]` while the accelerator reads from `buf[(i-1) % 2]`.  Slots must
-be 64-byte aligned to match AXI burst width and sparse-interconnect bank
-granularity.
-
-### 4.3 Flag-based sync (experimental)
-
-Replacing the hw_barrier with TCDM-based volatile flags (`dma_done`,
-`compute_done`) would let the faster core run ahead without waiting.  The flags
-must be in TCDM (not `static` / L3) for cross-core visibility.  This was
-attempted but requires careful handling of the DMA engine's transaction
-ordering.
-
----
+Each tiled tensor needs two TCDM slots: the DMA loads into `buf[i % 2]` while the accelerator reads
+`buf[(i-1) % 2]`. Slots must be 64-byte aligned, to match the AXI burst width and the bank
+granularity of the sparse interconnect.
 
 ## 5. Data-array alignment for DMA
 
-The DMA engine requires source and destination addresses to be aligned to the
-AXI data width (8 bytes).  Unaligned arrays land at 2- or 4-byte aligned
-addresses, causing `Misaligned Load/Store` faults on the `dmsrc` instruction.
+The DMA engine needs source and destination addresses aligned to the AXI data width (8 bytes).
+An unaligned array causes a `Misaligned Load/Store` fault on the `dmsrc` instruction.
+`format_vector` in `datagen_base.py` therefore emits every array in `data.h` with
+`__attribute__((aligned(8)))`.
 
-`datagen_base.py`'s `format_vector` passes `alignment=8` to
-`format_vector_definition()`:
+## 6. Byte reorders belong in the streamers
 
-```python
-def format_vector(self, type, var_name, value):
-    self.lines_data.append(format_vector_definition(type, var_name, value, alignment=8))
-```
-
-This emits `__attribute__((aligned(8)))` on every data array in `data.h`.  The
-`alignment` parameter is supported by `data_utils.py`'s
-`format_vector_definition()`.
-
----
+A scalar loop that reorders bytes in TCDM between two launches is far slower than the launches
+themselves. Express a reorder in the temporal and spatial strides of the streamer that writes or
+reads the buffer, or let the data generator emit the data in the order the next stage reads.

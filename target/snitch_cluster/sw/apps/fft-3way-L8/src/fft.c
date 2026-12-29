@@ -3,16 +3,15 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// Tiled 3-way partitioned EinFFT with a factor-8 axis on L3 (L = L1*L2*L3).
-// See docs/dataflow/05_fft.md "fft-3way-L8".
+// Tiled 3-way partitioned FFT that allows L3 < seqLenUnroll. See docs/dataflow/05_fft.md "fft-3way-L8".
 
 #include "../data/data.h"
 #include "snax-simbacore-lib.h"
 
 static inline uint32_t align64(uint32_t x) { return (x + 63u) & ~63u; }
 
-// --- l3-tile gathers from DRAM into contiguous tile-local buffers ---
-// _copy = real bytes fetched, _slot = padded dst stride (equal unless pad-m3).
+// --- Gathers of one l3-tile into contiguous buffers ---
+// _copy = real bytes, _slot = destination stride including the padding
 // in_tile: per k1-tile, copy slice s / l3-tile lt's m3-block (repeat over d).
 static inline void gather_in_tile(uint8_t* dst, uint32_t s, uint32_t lt) {
     for (uint32_t kt = 0; kt < M6_in_ktile_count; kt++) {
@@ -36,7 +35,7 @@ static inline void gather_tw2(uint8_t* dst, uint32_t lt) {
 int test() {
     int err = 0;
 
-    // L3: only the assembled full-dModel output (the H2 stays on-chip).
+    // L3: the output
     static uint8_t* ptr_output_l3 = NULL;
     if (snrt_global_core_idx() == 0) {
         (void)snrt_l3alloc(16 * 1024);
@@ -44,8 +43,7 @@ int test() {
     }
     snrt_cluster_hw_barrier();
 
-    // TCDM: full weights, tile-local gather + scratch, the assembled full H2. Partition 3's
-    // psum P3 overlays the dead stage-1-4 scratch (ptr_in); H2 survives into partition 3.
+    // TCDM layout
     void* base           = snrt_l1_next();
     uint8_t* ptr_weight1 = (uint8_t*)base;
     uint8_t* ptr_weight2 = ptr_weight1 + align64(M6_length_weight1);
@@ -73,7 +71,7 @@ int test() {
         start_cycles = snrt_mcycle();
     }
 
-    // Weights: loaded once, broadcast across all slices and l3-tiles.
+    // Weights
     if (snrt_is_dm_core()) {
         snrt_dma_start_1d(ptr_weight1, M6_dft_weight1, M6_length_weight1);
         snrt_dma_start_1d(ptr_weight2, M6_dft_weight2, M6_length_weight2);
@@ -88,13 +86,10 @@ int test() {
                             M6_W3_##N##_tb, M6_W3_##N##_ts)
 
     for (uint32_t s = 0; s < M6_nb_d; s++) {
-        // --- stages 1-4 per l3-tile: assemble the full H2 (partition-3 input) ---
-        // Prologue: gather tile 0's inputs + zero its gemm1 psum. Every later tile's
-        // gathers + P-zeros are prefetched on the DM core behind the previous tile's
-        // noop compute, so the loop body has no exposed DMA except the H2 assembly.
+        // --- partitions 1 and 2 per l3-tile, assembling the full H2 ---
+        // Load tile 0 and zero its psum. Later tiles are loaded behind the reorders of the tile before.
         if (snrt_is_dm_core()) {
-            // pad-m3: the gather fills only the real L3 m3; zero the tiles first so the padded
-            // (L3t-L3) m3 are zero (they then stay zero through the linear stages 1-2).
+            // The gathers skip the padding, so zero the buffers first
             if (M6_pad_m3) {
                 simba_dma_fill_zero(ptr_in, M6_in_tile_bytes);
                 simba_dma_fill_zero(ptr_tw1, M6_tw1_tile_bytes);
@@ -190,8 +185,7 @@ int test() {
             }
             snrt_cluster_hw_barrier();  // D: H2 ready; next tw2 + next psum prefetched
 
-            // Assemble this l3-tile's H2 into the full TCDM H2 ([re | im] regions).
-            // pad-m3: extract the real L3 m3 out of each padded L3t group; else straight-copy.
+            // Copy the tile into the [re | im] regions of the full H2, without the padding
             if (snrt_is_dm_core()) {
                 if (M6_pad_m3) {
                     snrt_dma_start_2d(ptr_H2_full, ptr_H2, M6_ex_block,
@@ -210,8 +204,7 @@ int test() {
             snrt_cluster_hw_barrier();
         }
 
-        // --- partition 3: K-tile over nb_l3 chunks of the [re | im] H2, accumulate
-        //     (NO_REQUANT) and requant on the last. Full N; psum stays in TCDM. ---
+        // --- partition 3 in nb_l3 K-chunks, requant on the last ---
         if (snrt_is_dm_core()) {
             simba_dma_fill_zero(ptr_P3, M6_slot_size);
             snrt_dma_wait_all();
@@ -232,7 +225,7 @@ int test() {
         }
         snrt_cluster_hw_barrier();
 
-        // Scatter this slice's partition-3 output into its d-slice of the full L3 output.
+        // Scatter the output into the d-slice of the full output in L3
         if (snrt_is_dm_core()) {
             snrt_dma_start_2d(ptr_output_l3 + s * M6_out_block_slice, ptr_P3, M6_out_block_slice,
                               /*dst_stride=*/M6_out_block_full, /*src_stride=*/M6_out_block_slice,

@@ -55,11 +55,7 @@ class DataGenerator(DataGeneratorBase):
         b_array_width = dInnerUnroll * FP8
         assert a_in_width % iscore_serial_width == 0, "a_in_width must be divisible by iscore_serial_width"
 
-        # ------ Tiling along dInner / K (accumulating) ---------------------------------
-        # Each tile invokes the iscore with K_t = dInner_tile / dInnerUnroll inner steps.
-        # The CD buffer is shared across tiles (psum accumulates in place via R13 -> W3).
-        # Non-final tiles run in M5_ISGEMM_NO_REQUANT to keep the psum in BF16; the final
-        # tile switches to M4_ISGEMM to apply the FP8 requant.
+        # K-tiling: a tile runs K_t reduction steps and accumulates into the shared CD buffer
         assert dInner % (dInnerUnroll * nb_tiles) == 0, (
             f"dInner ({dInner}) must be a multiple of dInnerUnroll * nb_tiles "
             f"({dInnerUnroll} * {nb_tiles} = {dInnerUnroll * nb_tiles})"
@@ -72,12 +68,11 @@ class DataGenerator(DataGeneratorBase):
         assert downsized_dModel == dModel / b_downsize_factor, f"{dModel / b_downsize_factor} must be an integer"
         assert downsized_dModel * b_in_width == dModel * b_array_width
 
-        # CD: FULL buffer, accumulates in place across tiles. Per invocation the streamer
-        # sweeps the entire output K_t times (stride 0 in the K dim).
+        # CD: every K-step walks the whole output matrix
         psum_bounds_and_strides = (
             [
                 (seqLen // seqLenUnroll) * dModel,  # full output sweep
-                K_t,  # K iterations within the per-tile invocation
+                K_t,  # K-steps of a tile
             ],
             [
                 seqLenUnroll * BF16 // 8,
@@ -86,11 +81,11 @@ class DataGenerator(DataGeneratorBase):
         )
 
         streamers = {
-            "R11": (  # iscore A. ConvFormat: K is outermost, so per-tile slice is contiguous.
+            "R11": (  # iscore A of one tile, contiguous in ConvFormat
                 [K_t * (seqLen // seqLenUnroll) * (a_in_width // iscore_serial_width)],
                 [iscore_serial_width // 8],
             ),
-            "R12": (  # iscore weight. K-tiled; per-tile slice is contiguous.
+            "R12": (  # iscore weight of one tile, contiguous
                 [
                     downsized_dModel,  # N
                     seqLen // seqLenUnroll,  # M

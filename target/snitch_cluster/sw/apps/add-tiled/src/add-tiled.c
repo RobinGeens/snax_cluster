@@ -3,8 +3,7 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// Element-wise FP8 sum of nb_in tensors over nb_tiles tiles, double-buffered through TCDM: one
-// SIMD_ADD_FP8 pass per further operand and tile. Every tile streams the same golden tile from L3.
+// Element-wise FP8 sum of nb_in tensors over nb_tiles tiles, double-buffered through TCDM.
 // See docs/dataflow/23_add_tiled.md.
 
 #include <stdint.h>
@@ -12,10 +11,9 @@
 #include "../data/data.h"
 #include "snax-simbacore-lib.h"
 
-// Inlined start/wait as in rmsnorm-tiled: a SIMD pass never uses the R10/R11 delayed streamers.
-// START is a pulse -- the streamer latches its config at the rising edge.
+// Start/wait for a SIMD pass, which uses no delayed streamers (R10/R11)
 static inline void simd_start(uint32_t mode) {
-    write_csr(MODE, mode);  // MODE is read in real time, must be set before START (never preloaded)
+    write_csr(MODE, mode);
     _set_streamer_start();
     _set_simbacore_start();
     write_csr(STREAMER_START_CSR, 0);
@@ -34,7 +32,7 @@ int test() {
     uint8_t* ptr_a[2];
     ptr_a[0] = (uint8_t*)base;
     ptr_a[1] = ptr_a[0] + M8_length_tile;
-    // +32 B: shift the operand slots' bank group off the a slots' so R13 does not contend with R7/W3
+    // +32 B: another bank group than the a slots
     uint8_t* ptr_b[2][ADD_NB_OPERANDS];
     for (uint32_t k = 0; k < ADD_NB_OPERANDS; k++) {
         ptr_b[0][k] = ptr_a[1] + M8_length_tile + 32 + 2 * k * M8_length_tile;
@@ -55,7 +53,7 @@ int test() {
         init_cycle_counter();
         start_cycles = snrt_mcycle();
 
-        // Reserve 16 KiB so snrt_l3alloc does not overlap the runtime's putc_buffer.
+        // Reserve the putc_buffer region
         (void)snrt_l3alloc(16 * 1024);
         l3_out = (uint8_t*)snrt_l3alloc((uint32_t)nb_tiles * M8_length_tile);
     }
@@ -69,8 +67,7 @@ int test() {
     }
     snrt_cluster_hw_barrier();
 
-    // Double-buffered pipeline. While the SIMD core adds tile n (slot n&1), the DM core
-    // (concurrently) DMAs tile n-1's result out and tile n+1's inputs in (both via slot (n+1)&1).
+    // While the SIMD core adds tile n (slot n&1), the DM core stores tile n-1 and loads tile n+1 (other slot)
     for (uint32_t n = 0; n < nb_tiles; n++) {
         uint32_t s     = n & 1;
         uint32_t other = s ^ 1;
@@ -92,7 +89,7 @@ int test() {
                                       (uint32_t)ptr_a[s], M8_W3_out_ss, M8_W3_out_tb, M8_W3_out_ts);
                 simd_start(M16_SIMD_ADD_FP8);
                 simd_wait();
-                // Drain the SIMD write buffer to TCDM before the next pass reads it or the DM core DMAs it out.
+                // Fence before the next pass reads the slot or the DM core moves it out
                 asm volatile("fence" ::: "memory");
                 simbacore_cycles_total += read_simbacore_perf_counter();
             }
@@ -103,7 +100,7 @@ int test() {
         snrt_cluster_hw_barrier();
     }
 
-    // Flush the last tile's output (issued after the loop since it has no successor iteration).
+    // Store the last tile
     if (snrt_is_dm_core()) {
         snrt_dma_start_1d(l3_out + (nb_tiles - 1) * M8_length_tile, ptr_a[(nb_tiles - 1) & 1], M8_length_tile);
         snrt_dma_wait_all();

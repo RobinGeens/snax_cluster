@@ -5,8 +5,8 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# Datagen for einfft-double-conflictfree: the golden data of einfft-tiled-is-osgemm, with the four matmuls
-# of a branch in one IS_OSGEMM launch. See docs/dataflow/06_einfft_mlp.md.
+# Datagen for einfft-double-conflictfree, on the golden data of einfft-tiled-is-osgemm.
+# See docs/dataflow/20_double_gemm_conflict_free.md.
 
 import pathlib
 import sys
@@ -22,19 +22,14 @@ from datagen_base import DataGeneratorBase, FP8, BF16, BANK_BYTES  # type: ignor
 from datagen_cli import main as datagen_cli_main  # type: ignore[import]
 
 
-# Skip-128 block: low 128 B of every 256 B map to banks 0-15, high 128 B to banks 16-31.
-# See docs/dataflow/20_double_gemm_conflict_free.md.
+# Half of a 256 B block. The low halves lie in banks 0-15, the high halves in banks 16-31.
 SKIP_BLOCK = 128
 
 
 def skip128(bounds, strides, block=SKIP_BLOCK):
-    """Rewrite a streamer (temporal bounds + byte strides, dim0 = contiguous beat sweep)
-    into the bank-partitioned skip access pattern: dim0 is split so it sweeps exactly
-    one `block` (128 B, or 64 B for buffers that are no multiple of 128 B), the blocks sit
-    on 256 B centres and every original outer stride is scaled by 256 / block.
-    Keeps every access of this streamer inside its 16-bank half. Drop trailing bound-1
-    loop dims before calling so the split does not overflow the 4-dim AGU budget.
-    """
+    """Rewrite a streamer (temporal bounds and byte strides, dim 0 = contiguous beat sweep) for the skip layout:
+    dim 0 is split into `block` B pieces on 256 B centres and every outer stride is scaled by 256 / block.
+    Drop trailing dims of bound 1 before the call, the AGU has 4 dims."""
     s0 = strides[0]
     assert block % s0 == 0, f"beat stride {s0} must divide {block}"
     inner = block // s0  # beats per block
@@ -51,7 +46,7 @@ def skip128(bounds, strides, block=SKIP_BLOCK):
 
 
 class DataGenerator(DataGeneratorBase):
-    # Shares all golden data with einfft-tiled-is-osgemm, so the sbt output dir stays that app's.
+    # Uses the generated data of einfft-tiled-is-osgemm
     APP_NAME = "einfft-tiled-is-osgemm"
     NB_BRANCHES = 4
     TCDM_BYTES = 512 * 1024
@@ -84,7 +79,7 @@ class DataGenerator(DataGeneratorBase):
     # Bias expansion helpers.
     # ------------------------------------------------------------------
     def _semi_expand_bias_conv(self, bias_flat, nBranches, dPerB, seqLen, Mu, Nu, conv_unroll):
-        """REAL-side bias: conv-walk semi-expanded (mirrors einfft-tiled)."""
+        """Bias of the real side, expanded in ConvFormat order."""
         repeat = 16 // conv_unroll
         groups_per_d3 = Nu // conv_unroll
         n_d3 = dPerB // Nu
@@ -145,8 +140,7 @@ class DataGenerator(DataGeneratorBase):
         w_block = SKIP_BLOCK if w_tile_bytes % SKIP_BLOCK == 0 else SKIP_BLOCK // 2
         assert w_tile_bytes % w_block == 0, f"weight tile {w_tile_bytes} B not a multiple of {w_block} B"
 
-        # One launch computes [rr | ii]: the outermost R0 loop steps from x_re to x_im while R1 and W0
-        # walk [W_re | W_im] and [rr | ii] linearly.
+        # One launch computes [rr | ii]: the outermost R0 loop steps from x_re to x_im
         os_streamers = {
             "R0": skip128([K_os * M, N_os, 2], [a_in_width // 8, 0, len_x_branch]),
             "R1": skip128([downsized_K, M, 2 * N_os], [b_in_width // 8, 0, w_tile_bytes], w_block),
@@ -174,7 +168,7 @@ class DataGenerator(DataGeneratorBase):
         n_fp8_cycles = n_elems // 32
         n_bf16_cycles = n_elems // 16
 
-        # REAL-side conv-walk bias R13 (4-dim, mirrors einfft full / N_t = N_os).
+        # R13 walk over the bias of the real side
         groups_per_d3 = Nu // conv_unroll
         group_bytes = 16 * BF16 // 8
         l2_count = seqLen // Mu
@@ -182,10 +176,7 @@ class DataGenerator(DataGeneratorBase):
         r13_bias_tb = [Mu // (16 // conv_unroll), dim1_bound, N_os, 1]
         r13_bias_ts = [0, group_bytes, dim1_bound * group_bytes, 0]
 
-        # R7_widen and R13_fp8_skip read rr/ii (skip-128, OS half) in the fused real
-        # pass1'; R7_bf16_skip reads the IS psum P (skip-128, IS half) in the folded
-        # imag narrow. The other SIMD streamers touch only contiguous staging/bias/output
-        # buffers and stay linear.
+        # R7_widen, R13_fp8_skip (rr, ii) and R7_bf16_skip (psum) walk skip-128 buffers
         r7_spatial = [BANK_BYTES, 2 * BANK_BYTES]
         r7_widen_skip_tb, r7_widen_skip_ts = skip128([n_fp8_cycles], [32])
         r13_fp8_skip_tb, r13_fp8_skip_ts = skip128([n_fp8_cycles], [32])
@@ -212,7 +203,6 @@ class DataGenerator(DataGeneratorBase):
         len_bias_mini_branch = (dPerB // Nu) * l2_count * groups_per_d3 * 16 * BF16 // 8
         len_bias_im_branch = seqLen * dPerB * BF16 // 8  # full flattenCD bias
 
-        # skip-128 layout requires every DMA'd skip buffer to be a whole number of 128 B blocks.
         for nm, ln in (("x_branch", len_x_branch), ("cd", len_cd)):
             assert ln % SKIP_BLOCK == 0, f"skip buffer {nm} length {ln} not a multiple of {SKIP_BLOCK}"
 
@@ -286,7 +276,7 @@ class DataGenerator(DataGeneratorBase):
         }
 
         self.build_mode(mode_id, streamers, scalars=scalars, test_data=test_data, tests=tests)
-        # Chunks run back to back in one pipeline (the full-layer program); each replays the golden chunk.
+        # One activation chunk by default
         if "nb_chunks" not in self.kwargs:
             self.format("uint32_t", "nb_chunks", 1)
 

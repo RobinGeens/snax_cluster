@@ -3,19 +3,7 @@
 # Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
-# Standalone L1 TCDM memory model for P1-tiled-D
-#
-# Phase-1-only Mamba with dInner-axis tiling; conv_out staged through L3. Phase 2 is not
-# built, so iscore_out_P2 is never allocated (the FULL set is smaller than main-tiled's).
-#
-# FULL (always live):
-#   oscore_in, iscore_out_P1 (= dt|B|C psums, BC bank-padded)
-#
-# Phase 1 ping-pong (×2 each):
-#   oscore_weight_tile, conv_weight_tile, conv_bias_tile,
-#   iscore_weight_tile, conv_out_tile (DMA to L3)
-#
-# Peak = align64(FULL) + P1 ping-pong
+# Standalone L1 TCDM memory model for the `P1-tiled-D` app. See docs/dataflow/04_mamba_main.md.
 
 import os
 import sys
@@ -53,9 +41,9 @@ def build_report(params: dict) -> MemoryReport:
         },
     )
 
-    # FULL buffers (oscore_in preloaded; iscore_out_P1 holds the dt|B|C psums)
+    # Full buffers
     len_oscore_in = L * dModel * FP8 // 8
-    len_iscore_out_P1 = bc_pad_iscore_out_bytes(params, L, xProjDim)  # BC bank pad §5.5
+    len_iscore_out_P1 = bc_pad_iscore_out_bytes(params, L, xProjDim)
 
     full_bufs = [
         ("oscore_in", len_oscore_in),

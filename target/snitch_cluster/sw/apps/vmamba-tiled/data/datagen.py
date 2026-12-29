@@ -5,9 +5,7 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# VMamba SS2D tiled datagen. Inherits main-tiled's tiling infrastructure
-# (Phase 1 + Phase 2 streamer configs, tile sizes, K-step configs) and adds
-# VMamba-specific data (per-direction inputs, cross-merge SIMD, RMSNorm SIMD).
+# VMamba SS2D on the tiled streamer programs of main-tiled. See docs/dataflow/07_vmamba.md.
 
 import pathlib
 import sys
@@ -58,8 +56,7 @@ class DataGenerator(MainTiledDataGenerator):
 
     def read_and_format_vector(self, mode_id, type, tensor_name):
         if self.bc_swizzle and tensor_name == "iscore_bias":
-            # P1 psum init (emitted under DATA_MODE_ID here); pre-swizzled like main-tiled's.
-            # The P2 psum init is the separate "iscore_bias_P2" tensor and stays logical.
+            # P1 psum init, swizzled as in main-tiled. The one of P2, iscore_bias_P2, is not.
             data = self._read_data_int(f"M{mode_id}_{tensor_name}.bin")
             data = self._swizzle_u16_image(data, self._iscore_out_p1_addr)
             self.format_vector(type, f"M{mode_id}_{tensor_name}", data)
@@ -77,7 +74,7 @@ class DataGenerator(MainTiledDataGenerator):
         self.lines_params.append(comment)
 
     # =========================================================================
-    # Phase 1 — tiled streamer configs (reuses main-tiled's _build_p1_streamers)
+    # Phase 1
     # =========================================================================
     def _build_Phase1_tiled_streamers(self):
         mode_id = 1
@@ -94,7 +91,7 @@ class DataGenerator(MainTiledDataGenerator):
         len_conv_bias = self.dInner * FP8 // 8
         len_conv_out = self.seqLen * self.dInner * FP8 // 8
         len_iscore_weight = self.dInner * self.xProjDim * FP8 // 8
-        len_iscore_out = self.iscore_out_bytes  # BC bank pad §5.5
+        len_iscore_out = self.iscore_out_bytes
 
         for v in (len_oscore_weight, len_conv_weight, len_conv_bias, len_conv_out, len_iscore_weight):
             assert v % nb == 0, f"Phase1 length {v} not divisible by nb_tiles {nb}"
@@ -110,8 +107,7 @@ class DataGenerator(MainTiledDataGenerator):
         ]
         lengths, deltas = self._collect_lengths_and_deltas(specs)
 
-        # main.c places iscore_out at (2 KiB-aligned base) + len_oscore_in: the swizzle-phase
-        # anchor for the bias image (bc_swizzle).
+        # Offset of iscore_out from the 2 KiB-aligned base, for the swizzled bias
         self._iscore_out_p1_addr = len_oscore_in
         if self.bc_swizzle:
             assert len_oscore_in % 256 == 0 and len_iscore_out % 256 == 0
@@ -135,7 +131,7 @@ class DataGenerator(MainTiledDataGenerator):
         self.read_and_format_vector(mid, "uint16_t", "iscore_bias")
 
     # =========================================================================
-    # Phase 2 — tiled streamer configs
+    # Phase 2
     # =========================================================================
     def _build_Phase2_tiled_streamers(self):
         mode_id = 2
@@ -173,7 +169,7 @@ class DataGenerator(MainTiledDataGenerator):
                 [self.downsized_dModel, self.seqLen // self.seqLenUnroll, N_kern],
                 [self.gemm_weight_width // 8, 0, self.downsized_dModel * self.gemm_weight_width // 8],
             ),
-            "R2": (  # switchCore in (dt); BC bank pad §5.5
+            "R2": (  # switchCore in (dt)
                 [self.dtRank * FP8 // self.switchcore_width, self.seqLenUnroll,
                  self.seqLen // self.seqLenUnroll, dInner_kern // self.convUnroll],
                 [self.bc_matrix_stride, BANK_BYTES,
@@ -193,7 +189,7 @@ class DataGenerator(MainTiledDataGenerator):
             ),
             "R6": ([dInner_kern * (suc_parallel_widthA // self.suc_serial_width_A)],
                    [self.suc_serial_width_A // 8]),
-            "R7": (  # SUC BC; BC bank pad §5.5
+            "R7": (  # SUC BC
                 [(2 * self.dState * FP8) // (2 * self.suc_serial_width_BC), self.seqLenUnroll,
                  self.seqLen // self.seqLenUnroll, dInner_kern // self.delaySU],
                 [((2 * self.suc_serial_width_BC // 8) * self.seqLenUnroll // self.bc_matrix_bytes)
@@ -234,7 +230,7 @@ class DataGenerator(MainTiledDataGenerator):
         len_oscore_in = self.seqLen * self.dModel * FP8 // 8
         len_oscore_weight = self.dModel * self.dInner * FP8 // 8
         len_z = tensor_size
-        len_dt_BC = (self.seqLen // self.seqLenUnroll) * self.dt_bc_window_bytes  # BC bank pad §5.5
+        len_dt_BC = (self.seqLen // self.seqLenUnroll) * self.dt_bc_window_bytes
         len_dt_weight_1 = self.dInner * (self.dtRank // self.dtRankUnroll) * self.dConv * FP8 // 8
         len_dt_weight_2 = self.dInner * (self.dtRank // self.dtRankUnroll) * (self.dtRankUnroll - self.dConv) * FP8 // 8
         len_dt_bias = self.dInner * FP8 // 8
@@ -299,7 +295,7 @@ class DataGenerator(MainTiledDataGenerator):
         self.read_and_format_vector(mid, "uint16_t", "iscore_bias_P2")
 
     # =========================================================================
-    # VMamba-specific test data (per-direction inputs, cross-merge, RMSNorm)
+    # Data of the four directions, cross-merge and RMSNorm
     # =========================================================================
     def _build_vmamba_test_data(self):
         mid = DATA_MODE_ID
@@ -317,7 +313,7 @@ class DataGenerator(MainTiledDataGenerator):
         self.format("uint32_t", "dir_size_iscore_weight", self.dInner * self.xProjDim * FP8 // 8)
         self.format("uint32_t", "dir_size_y_invperm", dir_LD)
 
-        # ---- SIMD ADD streamers for cross-merge (FP8 element-wise add) ----
+        # ---- Cross-merge ----
         simd_fp8_lanes = self.kwargs["simdLanes_fp8"]
         n_simd_cycles = self.seqLen * self.dInner // simd_fp8_lanes
         simd_streamers = {
@@ -332,7 +328,7 @@ class DataGenerator(MainTiledDataGenerator):
         assert f"M{simd_mode_id}_SIMD_ADD_FP8" in self.kwargs
         self.build_mode(simd_mode_id, simd_streamers, scalars={}, test_data={}, tests={})
 
-        # ---- RMSNorm SIMD streamer configs ----
+        # ---- RMSNorm ----
         L = self.seqLen
         D = self.dInner
         simdLanes_bf16 = self.kwargs["simdLanes_bf16"]
@@ -352,19 +348,15 @@ class DataGenerator(MainTiledDataGenerator):
             "W3_x": bounds_LD,
             "R7_rms": bounds_L,
             "W3_rms": bounds_L,
-            # Sum-of-squares reduction: accumulate D channels (inner loop) per token-group
-            # (outer loop). Channel stride is L (tokens are contiguous per channel in the (D,L)
-            # buffer), not simdLanes — the two coincide only at seqLen==16.
+            # Sum of squares: over the channels, then the next token group
             "R7_rms_x": ([D, L // simdLanes_bf16],
                          [L * BF16 // 8, simdLanes_bf16 * BF16 // 8]),
-            # x*(1/rms): x streams channel-major (token-group inner); broadcast invRms so each
-            # token-group's 16 lanes pair with their own rms value (inner=token-group, outer=channel).
+            # x * rms: the rms vector is repeated for every channel
             "R13_x_rms": (
                 [L // simdLanes_bf16, D],
                 [simdLanes_bf16 * BF16 // 8, 0],
             ),
-            # x*weight: x streams channel-major; weight (16 copies per channel) is reused across
-            # the token-groups of a channel (inner=token-group@0, outer=channel).
+            # x * weight: the weight of a channel is repeated over its token groups
             "R7_x_w": bounds_LD,
             "R13_x_w": ([L // simdLanes_bf16, D],
                         [0, simdLanes_bf16 * BF16 // 8]),
@@ -373,10 +365,7 @@ class DataGenerator(MainTiledDataGenerator):
                           [BANK_BYTES]),
         }
 
-        # RMSNorm overlays merge_b: cross-merge consumes merge_b on the fly and
-        # only merge_a (final y) is needed past the cross-merge loop. Starting
-        # rms_x_bf16 at merge_b's address keeps merge_a (FP8 source) intact while
-        # widening writes BF16 into the merge_b region, fitting RMSNorm in TCDM.
+        # The RMSNorm buffers overlay merge_b, which is free after the merge
         rms_base = (L * D * FP8 // 8 + 63) & ~63
 
         rms_specs = [

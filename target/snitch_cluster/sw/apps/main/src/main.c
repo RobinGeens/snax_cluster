@@ -2,6 +2,8 @@
 // Not released under license. All rights reserved.
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
+//
+// Mamba main, Phase 1 and Phase 2 without tiling. See docs/dataflow/04_mamba_main.md.
 
 #include "helper.c"
 #include "snax-simbacore-lib.h"
@@ -11,16 +13,15 @@ int test_phase1_and_2() {
 
     printf("This Snitch is awake and ready to roll!\r\n");
 
-    // Allocation. Let's start by naively allocating space for each individual tensor.
-    // Base is aligned to the swizzle key period so datagen's bc_swizzle row indices hold.
+    // One buffer per tensor. The datagen swizzles iscore_out for a 2 KiB-aligned base.
     void* tcdm_base_ptr = (void*)(((uintptr_t)snrt_l1_next() + 2047) & ~(uintptr_t)2047);
     // Phase 1
     uint8_t* ptr_oscore_in        = (uint8_t*)(tcdm_base_ptr + M1_addr_oscore_in);      // P1 & P2
-    uint8_t* ptr_oscore_weight_P1 = (uint8_t*)(tcdm_base_ptr + M1_addr_oscore_weight);  // Can be tiled an overwritten
+    uint8_t* ptr_oscore_weight_P1 = (uint8_t*)(tcdm_base_ptr + M1_addr_oscore_weight);
     uint8_t* ptr_conv_weight      = (uint8_t*)(tcdm_base_ptr + M1_addr_conv_weight);
     uint8_t* ptr_conv_bias        = (uint8_t*)(tcdm_base_ptr + M1_addr_conv_bias);
     uint8_t* ptr_conv_out         = (uint8_t*)(tcdm_base_ptr + M1_addr_conv_out);       // P1 & P2
-    uint8_t* ptr_iscore_weight_P1 = (uint8_t*)(tcdm_base_ptr + M1_addr_iscore_weight);  // Can be tiled and overwritten
+    uint8_t* ptr_iscore_weight_P1 = (uint8_t*)(tcdm_base_ptr + M1_addr_iscore_weight);
     uint16_t* ptr_iscore_out_P1   = (uint16_t*)(tcdm_base_ptr + M1_addr_iscore_out);    // holds the psums
 
     // Phase 2
@@ -109,8 +110,6 @@ int test_phase1_and_2() {
 
     // Call compute core
     if (snrt_global_core_idx() == 0) {
-        uint32_t start_cycles_phase2 = snrt_mcycle();
-
         set_streamer_phase2((uint32_t)ptr_oscore_in, (uint32_t)ptr_oscore_weight_P2,                      //
                             (uint32_t)ptr_z, (uint32_t)ptr_dt_in,                                         //
                             (uint32_t)ptr_dt_weight_1, (uint32_t)ptr_dt_weight_2, (uint32_t)ptr_dt_bias,  //
@@ -142,7 +141,7 @@ int test_phase1_and_2() {
                                    M2_test_samples_iscore_out, nb_test_samples, "iscore_out");
 
         printf("Test Phase1 and Phase2: seqLen=%d, dModel=%d\n", seqLen, dModel);
-        printf("%s: %u/%d errors.\n", err ? "FAIL" : "PASS", err, 5 * nb_test_samples);
+        printf("%s: %u/%d errors.\n", err ? "FAIL" : "PASS", err, 3 * nb_test_samples);
     }
 
     snrt_cluster_hw_barrier();

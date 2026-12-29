@@ -5,7 +5,7 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# Tiled 3-way partitioned EinFFT (L = L1 * L2 * L3). See docs/dataflow/05_fft.md
+# Tiled 3-way partitioned FFT that allows L3 < seqLenUnroll. See docs/dataflow/05_fft.md "fft-3way-L8".
 
 import pathlib
 import sys
@@ -67,34 +67,29 @@ class DataGenerator(DataGeneratorBase):
         L1_padded = self.kwargs["L1_padded"]
         L2_padded = self.kwargs["L2_padded"]
         L3_padded = self.kwargs["L3_padded"]
-        nb_d = self.kwargs["nb_tiles_A"]  # outer dModel-slice count
-        # l3-tiling: stages 1-4 run per l3-tile; partition3 K-accumulates the nb_l3 tiles.
+        nb_d = self.kwargs["nb_tiles_A"]  # number of dModel slices
+        # Everything before partition 3 runs per l3-tile
         l3_tile = self.kwargs.get("l3_tile", L3)
         assert L3 % l3_tile == 0, f"L3 ({L3}) must be divisible by l3_tile ({l3_tile})"
         nb_l3 = L3 // l3_tile
-        # Non-async variant keeps the whole partition-3 psum on-chip; no output N-tiling.
+        # Partition 3 is not N-tiled
         nb_ntile = 1
 
-        # dModel is the independent batch axis of every partition: slice it and run
-        # the full kernel per slice. dM = channels per slice.
+        # The whole kernel runs per slice of dM channels
         assert dModel % nb_d == 0, f"dModel ({dModel}) must be divisible by nb_tiles_A ({nb_d})"
         dM = dModel // nb_d
 
-        # GEMM dims per partition. M/K are per-row/per-contraction (dModel-independent);
-        # only the N (output) axis carries the (sliced) dModel factor.
+        # GEMM dims per partition
         M_1 = (2 * L1) // seqLenUnroll
         M_2 = (2 * L2) // seqLenUnroll
         M_3 = (2 * L3) // seqLenUnroll
         K_1 = L1_padded // dInnerUnroll
         K_2 = 2 * L2_padded // dInnerUnroll
         K_3 = 2 * L3_padded // dInnerUnroll
-        # partition3 K-reduction split into nb_l3 invocations (accumulate in BF16, requant on last).
+        # Partition 3 is split into nb_l3 launches of K_3t K-steps
         assert K_3 % nb_l3 == 0, f"K_3 ({K_3}) must be divisible by nb_l3 ({nb_l3})"
         K_3t = K_3 // nb_l3
-        # Stages 1-4 run per l3-tile on contiguous tile-local buffers gathered by DMA, with the
-        # un-tiled descriptors (L3 -> L3t, L -> Lt). pad-m3 mode (L3 < seqLenUnroll): stages 1-2
-        # run on a padded L3t=seqLenUnroll tile (zeros stay zero through the linear stages), then
-        # the real L3 m3 are extracted for partition3.
+        # Dims of one l3-tile. An L3 below seqLenUnroll is padded up to it before partition 3.
         pad_m3 = L3 < seqLenUnroll
         if pad_m3:
             assert l3_tile == L3 and nb_l3 == 1, "pad-m3 (L3<16) mode is un-tiled: set l3_tile = L3"
@@ -103,8 +98,8 @@ class DataGenerator(DataGeneratorBase):
             assert (2 * l3_tile) % seqLenUnroll == 0, f"2*l3_tile ({2 * l3_tile}) must be a multiple of {seqLenUnroll}"
             L3t = l3_tile
         Lt = L1 * L2 * L3t
-        # L2 must be <= seqLenUnroll (gemm2 B-reorder needs an m2-block of one 16-tile).
-        assert L2 <= seqLenUnroll, f"L2 ({L2}) must be <= seqLenUnroll ({seqLenUnroll}); see note above"
+        # The reorder in front of gemm2 needs the m2 values in one block of seqLenUnroll
+        assert L2 <= seqLenUnroll, f"L2 ({L2}) must be <= seqLenUnroll ({seqLenUnroll})"
         N_1 = dM * L2 * L3t
         N_2 = dM * L1 * L3t
         N_3 = dM * L1 * L2
@@ -134,11 +129,10 @@ class DataGenerator(DataGeneratorBase):
 
         psum_bounds_and_strides_1 = ([M_1 * N_1, K_1], [cd_array_width // 8, 0])
         psum_bounds_and_strides_2 = ([M_2 * N_2, K_2], [cd_array_width // 8, 0])
-        # partition3 psum walks ONE N-tile's output (M_3*N_3t), K_3t contraction steps per
-        # invocation; the nb_l3 invocations read-accumulate into the same psum (stride-0 K).
+        # Partition 3 accumulates onto one psum, in K_3t K-steps per launch
         psum_bounds_and_strides_3 = ([M_3 * N_3t, K_3t], [cd_array_width // 8, 0])
 
-        # Per-slice descriptors: identical to un-tiled fft-3way with `dModel -> dM`.
+        # Streamers of one slice
         streamers = {
             # Step 1: partition 1.
             "R11_1": (
@@ -158,7 +152,7 @@ class DataGenerator(DataGeneratorBase):
                     (L3t * FP8 // 8 // BANK_BYTES) * seqLenUnroll * BANK_BYTES,
                     BANK_BYTES,
                     seqLenUnroll * L2 * L3t * dM * FP8 // 8,
-                    # d-slice within one bank-transposed M-tile (= Lt only when L1 == seqLenUnroll).
+                    # next d within one bank-transposed M-tile
                     seqLenUnroll * L2 * L3t * FP8 // 8,
                 ],
                 [seqLenUnroll * BANK_BYTES, Lt * dM * FP8 // 8],
@@ -222,7 +216,7 @@ class DataGenerator(DataGeneratorBase):
                 [2 * Lt * dM * FP8 // (2 * suc_serial_width_BC)],
                 [4 * BANK_BYTES],
             ),
-            # Step 5: partition 3. Reads the assembled [re|im] H2; K-tiled over nb_l3.
+            # Step 5: partition 3, in nb_l3 launches of K_3t K-steps.
             "R11_5": (
                 [2 * L3 * 2 * L3_padded * FP8 // iscore_serial_width // nb_l3],
                 [iscore_serial_width // 8],
@@ -234,70 +228,65 @@ class DataGenerator(DataGeneratorBase):
             "R13_5": psum_bounds_and_strides_3,
             "W3_5": psum_bounds_and_strides_3,
         }
-        # partition3 K-chunk base-pointer offsets (contiguous in the [re|im] order).
+        # Base-pointer offsets of the K-chunks
         weight3_kchunk_bytes = (2 * L3 * 2 * L3_padded * FP8 // 8) // nb_l3
         h2_kchunk_bytes = K_3t * downsized_N_3t * b_in_width // 8
 
-        # H2 assembly offsets: re half -> re region, im half -> im region of the full H2.
+        # Offsets in the full H2 ([re | im])
         h2_ktile_bytes = K_3t * downsized_N_3 * b_in_width // 8   # one l3-tile's H2 (re+im)
         h2_half_bytes = h2_ktile_bytes // 2                       # one re or im K-block
         h2_im_region = (2 * L * dM * FP8 // 8) // 2               # start of the im region in the full H2
 
         # ---------- Buffer sizes ------------------------------------------------
-        # Weights/twiddles depend on L only (broadcast over d) → FULL, loaded once.
+        # Weights and twiddles are the same for every d
         len_weight1 = 2 * L1 * L1_padded * FP8 // 8
         len_weight2 = 2 * L2 * 2 * L2_padded * FP8 // 8
         len_weight3 = 2 * L3 * 2 * L3_padded * FP8 // 8
         len_twiddles1 = 2 * L * FP8 // 8
         len_twiddles2 = 2 * L2 * L3 * FP8 // 8
-        # Activations: FULL is the golden/DMA size; SLICE is what lives in TCDM.
+        # Activations: the full size, and the slice that lives in TCDM
         len_in = L * dModel * FP8 // 8
         len_in_slice = L * dM * FP8 // 8
         len_partition3_out = 2 * L * dModel * BF16 // 8
 
-        # Output scatter: place slice s's dM channels into its d-slice of each of the M_3
-        # FP8 row-blocks. Block sizes use the real (FP8) sizes.
+        # Output scatter: M_3 FP8 row blocks, each with dM contiguous channels per slice
         out_block_full = dModel * L1 * L2 * seqLenUnroll * FP8 // 8
         out_block_slice = dM * L1 * L2 * seqLenUnroll * FP8 // 8
         out_nblk = M_3
 
-        # Input gather: dft_in is K-tile-major, so a slice's dM channels are gathered with a
-        # 2-D transfer over the L1/seqLenUnroll K-tiles.
+        # Input gather: one chunk per K-tile
         in_ktile_count = L1 // seqLenUnroll
         in_slice_chunk = dM * L2 * L3 * seqLenUnroll * FP8 // 8  # one K-tile of a slice
         in_ktile_stride = dModel * L2 * L3 * seqLenUnroll * FP8 // 8  # one full N-sweep in L3
 
-        # --- l3-tile gather of input + twiddles into contiguous tile-local buffers (from DRAM) ---
-        # in_tile: per k1-tile, copy the tile's m3-block (repeat over d). pad-m3: copy the real
-        # L3 m3 into a padded L3t slot (extra m3 stay zero in the pre-zeroed buffer).
-        l3_copy = L3 if pad_m3 else L3t                          # real m3 actually fetched from DRAM
-        in_gather_copy = l3_copy * L2 * seqLenUnroll * FP8 // 8   # real bytes copied per d
-        in_gather_slot = L3t * L2 * seqLenUnroll * FP8 // 8       # padded dst slot per d (== copy if no pad)
+        # --- Gathers of one l3-tile into contiguous buffers: `copy` is the real part, `slot` includes the padding ---
+        # in_tile: one 2-D DMA over d per k1-tile
+        l3_copy = L3 if pad_m3 else L3t                          # real m3 values
+        in_gather_copy = l3_copy * L2 * seqLenUnroll * FP8 // 8   # real bytes per d
+        in_gather_slot = L3t * L2 * seqLenUnroll * FP8 // 8       # padded slot per d
         in_gather_d_stride = L2 * L3 * seqLenUnroll * FP8 // 8    # full-L3 d stride in dft_in
-        in_gather_dst_ktile = dM * L3t * L2 * seqLenUnroll * FP8 // 8  # one k1-tile in in_tile (padded)
-        in_tile_bytes = Lt * dM * FP8 // 8                        # padded tile (Lt = L1*L2*L3t)
+        in_gather_dst_ktile = dM * L3t * L2 * seqLenUnroll * FP8 // 8  # one k1-tile in in_tile
+        in_tile_bytes = Lt * dM * FP8 // 8
         # twiddles1 (k1, j=m3*L2+m2), 2 bytes/entry (cos,sin): gather the tile's m3 j-block per k1.
         tw1_entry = 2 * FP8 // 8
         tw1_gather_copy = l3_copy * L2 * tw1_entry
         tw1_gather_slot = L3t * L2 * tw1_entry
         tw1_gather_src_stride = L2 * L3 * tw1_entry
         tw1_tile_bytes = L1 * L3t * L2 * tw1_entry               # 2*Lt (padded)
-        # twiddles2 (l2, l3), 2 bytes/entry: gather the tile's L3t columns per l2 row. pad-m3 source
-        # is already L3t-padded per k2 (src stride = L3t); otherwise it holds full L3 (src stride = L3).
+        # twiddles2 (l2, l3), 2 bytes/entry: gather the tile's L3t columns per l2 row. The generator pads short rows.
         tw2_gather_copy = L3t * tw1_entry
         tw2_gather_slot = L3t * tw1_entry
         tw2_gather_src_stride = (L3t if pad_m3 else L3) * tw1_entry
-        tw2_tile_bytes = L2 * L3t * tw1_entry                    # padded
-        # pad-m3 extract: per N, copy the real L3 re-m3 (re region) and L3 im-m3 (im region at
-        # +Lt*dM) out of each padded L3t group into the packed real B [N][L3 re, L3 im].
-        ex_block = L3 * FP8 // 8                  # real m3 per re/im (first L3 of each L3t group)
-        ex_src_group = L3t * FP8 // 8             # noop2 per-N stride within a region (L3t m3)
+        tw2_tile_bytes = L2 * L3t * tw1_entry
+        # Extraction of the real partition 3 input [N][L3 re, L3 im] from the padded groups
+        ex_block = L3 * FP8 // 8                  # real m3 per re/im
+        ex_src_group = L3t * FP8 // 8             # stride of the padded groups in a region
         ex_dst_group = 2 * L3 * FP8 // 8          # real B N-stride: [re L3 | im L3]
-        ex_im_src = Lt * dM * FP8 // 8            # im region offset (K-tile 1)
+        ex_im_src = Lt * dM * FP8 // 8            # im region offset
         ex_im_dst = L3 * FP8 // 8                 # im offset within a real N-group
         ex_repeat = dM * L1 * L2                  # number of N (d,k1,k2)
 
-        # Tile-local psum/scratch (1/nb_l3 of the full slot).
+        # Psum and scratch buffers
         slot_size = align64(2 * L * dM * BF16 // 8)              # full partition3 psum (gemm3 out)
         slot_size_tile = align64(2 * Lt * dM * BF16 // 8)        # gemm1/2 psum per l3-tile
         hsize_tile = slot_size_tile // 2                          # FP8 cmul/noop scratch per tile
@@ -326,9 +315,9 @@ class DataGenerator(DataGeneratorBase):
             "slot_size": slot_size,
             "nb_l3": nb_l3,
             "l3_tile": l3_tile,
-            "l3t": L3t,  # stages 1-2 tile size (= seqLenUnroll when padding, else l3_tile)
+            "l3t": L3t,  # l3-tile including the padding
             "pad_m3": 1 if pad_m3 else 0,
-            # l3-tile gather + tile-local buffer sizes (copy = real bytes, slot = padded dst)
+            # l3-tile gather + tile-local buffer sizes
             "in_gather_copy": in_gather_copy,
             "in_gather_slot": in_gather_slot,
             "in_gather_d_stride": in_gather_d_stride,
@@ -344,7 +333,7 @@ class DataGenerator(DataGeneratorBase):
             "tw2_tile_bytes": tw2_tile_bytes,
             "slot_size_tile": slot_size_tile,
             "hsize_tile": hsize_tile,
-            # pad-m3 extract (first L3 re-m3 and L3 im-m3 of each padded N-group -> packed real N-group)
+            # partition 3 input extraction
             "ex_block": ex_block,
             "ex_src_group": ex_src_group,
             "ex_dst_group": ex_dst_group,
@@ -358,8 +347,6 @@ class DataGenerator(DataGeneratorBase):
             "h2_kchunk_bytes": h2_kchunk_bytes,                # partition3 K-chunk h2 offset
         }
         scalars = {**lengths, **deltas, **slice_scalars}
-
-        # TCDM peak + OOM guard: see memory_model.py (run from run() via _run_memory_model).
 
         test_data = {
             **{

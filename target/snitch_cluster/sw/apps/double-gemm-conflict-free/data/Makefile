@@ -42,7 +42,7 @@ DATAGEN_CACHE_DIR := $(CLUSTER_DIR)/.datagen_cache/$(APP_NAME)
 clean-cache:
 	rm -rf $(DATAGEN_CACHE_DIR)
 
-# Runs BOTH Scala generators (OSGEMM mode 3 + ISGEMM mode 4) into the same output dir,
+# Runs both Scala generators (OSGEMM mode 3 + ISGEMM mode 4) into the same output dir,
 # then the Python datagen merges both into a single data.h.
 $(DATA_H): $(WORKLOAD_PARAMS) $(DATAGEN_PY) $(DATAGEN_DEPS)
 	@set -e; \

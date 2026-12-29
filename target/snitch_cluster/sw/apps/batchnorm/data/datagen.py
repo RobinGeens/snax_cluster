@@ -5,10 +5,7 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# Datagen for the standalone folded-BatchNorm + ReLU step (the SegFormer ConvModule
-# tail that follows the 1x1-conv / OS-core GEMM). Emits the SIMD per-channel-affine
-# streamer config and the lane-duplicated scale/shift vectors. See the matching scala
-# reference DataGeneratorBatchnorm and the per-channel multiply in rmsnorm (step 6).
+# Folded BatchNorm + ReLU. See docs/dataflow/03_simd_kernels.md.
 
 import pathlib
 import sys
@@ -54,10 +51,9 @@ class DataGenerator(DataGeneratorBase):
         ]
         lengths, deltas = self._collect_lengths_and_deltas(specs)
 
-        # Per-channel affine walk (bounds inner->outer; mirrors rmsnorm "x * weight"):
-        #   x   : (L, D) BF16 in IS-core out layout = [L/lanes][D][lanes]
-        #   vec : FmaHold b/c stream — one (scale, shift) lane-block pair per channel; the core
-        #         holds the pair for the channel's n_acc = L/lanes outputs
+        # Walks per channel, bounds from inner to outer:
+        #   x   : [L/lanes][D][lanes]
+        #   vec : one (scale, shift) pair of lane blocks per channel
         xw = (
             [L // simdLanes, D],
             [D * simdLanes * BF16 // 8, simdLanes * BF16 // 8],

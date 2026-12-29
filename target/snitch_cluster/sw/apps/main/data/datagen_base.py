@@ -92,10 +92,7 @@ class DataGeneratorBase(ABC):
             self.format("uint32_t", key, value)
 
     def resolve_safe_to_start(self, computed_r10, computed_r11):
-        """Resolve the P2 safe-to-start delays (R10/R11 start counts).
-        A missing key, or a missing PARAMS_IN env var, means "derive from the formula" (use the computed_* args). Any other
-        value overrides the formula.
-        """
+        """Start counts of R10 and R11: the values from params_in, or the computed ones if a key is missing or -1."""
         resolved = []
         for key, computed in zip(self.SAFE_TO_START_KEYS, (computed_r10, computed_r11)):
             value = int(self.kwargs.get(key, -1))

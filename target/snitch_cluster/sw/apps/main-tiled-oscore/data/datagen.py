@@ -5,9 +5,7 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# Datagen for main-tiled-oscore: the tiled/double-buffered/pipelined Mamba main program with the
-# os-core input (oscore_in) additionally L-tiled into an async TCDM ring.
-# Design: docs/dataflow/04_mamba_main.md (main tiling), docs/dataflow/09_async_tiling.md (oscore ring).
+# main-tiled with the OS-core input in an async ring. See docs/dataflow/09_async_tiling.md.
 
 import pathlib
 import random
@@ -16,9 +14,7 @@ import os
 import math
 import hjson
 
-# Fix the Python RNG so test_samples_* arrays are stable across regenerations.
-# (chisel-ssm's scala.util.Random still varies the .bin contents between sbt runs,
-# but those don't depend on this Python script's seed.)
+# Fixed seed for the test sample indices
 random.seed(0)
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "../../../../../../util/sim/"))
@@ -94,18 +90,17 @@ class DataGenerator(DataGeneratorBase):
         self.nb_tiles = self.kwargs["nb_tiles"]
         self.dInner_tile = self.dInner // self.nb_tiles
 
-        # B1: oscore_in L-tiling (async refill of an nb_slots-slot ring).
+        # L-tiles and ring slots of oscore_in
         self.nb_l_tiles = self.kwargs["nb_l_tiles"]
         self.nb_slots = self.kwargs.get("nb_slots", 2)
         self.L_tile = self.seqLen // self.nb_l_tiles
 
-        # BC bank-conflict fix via the AGU XOR swizzle (this app never carried bc_pad_banks).
-        # See docs/dataflow/22_agu_xor_swizzle.md.
+        # AGU XOR swizzle of dt_BC
         self.bc_swizzle = int(self.kwargs.get("bc_swizzle", 0))
 
     @staticmethod
     def _swz(a: int) -> int:
-        """AGU XOR bank swizzle (docs/dataflow/22_agu_xor_swizzle.md): addr[7:5] ^= addr[10:8]."""
+        """AGU XOR bank swizzle: addr[7:5] ^= addr[10:8]."""
         return (a & ~0xE0) | ((((a >> 5) ^ (a >> 8)) & 0x7) << 5)
 
     def _swizzle_u16_image(self, data, base):
@@ -119,7 +114,7 @@ class DataGenerator(DataGeneratorBase):
 
     def read_and_format_vector(self, mode_id, type, tensor_name):
         if self.bc_swizzle and mode_id == 1 and tensor_name == "iscore_bias":
-            # P1 R13/W3 access iscore_out through the swizzle: pre-swizzle the bias init image.
+            # P1 accesses iscore_out through the swizzle, so the bias is stored swizzled
             data = self._read_data_int(f"M{mode_id}_{tensor_name}.bin")
             data = self._swizzle_u16_image(data, self._iscore_out_p1_addr)
             self.format_vector(type, f"M{mode_id}_{tensor_name}", data)
@@ -130,7 +125,7 @@ class DataGenerator(DataGeneratorBase):
         """Verify all dInner-derived dimensions remain integer (and HW-legal) after tiling."""
         nb = self.nb_tiles
 
-        # B1: oscore_in L-tiling constraints.
+        # oscore_in ring
         nl = self.nb_l_tiles
         ns = self.nb_slots
         assert ns >= 2, f"nb_slots ({ns}) must be >= 2"
@@ -140,7 +135,7 @@ class DataGenerator(DataGeneratorBase):
             f"L_tile ({self.L_tile}) must be divisible by seqLenUnroll ({self.seqLenUnroll}). "
             f"L={self.seqLen}, nb_l_tiles={nl} gives L_tile={self.L_tile}."
         )
-        # Refill lead must hide the ~250 cc L3->TCDM refill latency (see main-tiled-oscore/status.md).
+        # A refill has to finish before the slot is read again
         lead_cc = ns * (self.L_tile // self.seqLenUnroll) * self.dModel
         assert lead_cc >= 384, (
             f"async refill lead nb_slots*(L_tile/Mu)*dModel = {lead_cc} cc < 384 cc -> tiles will tear; "
@@ -162,28 +157,20 @@ class DataGenerator(DataGeneratorBase):
         assert self.dInner % (self.convUnroll * nb) == 0
 
     def get_safe_to_start_delay(self, dInner: int):
-        """Per-kernel safe-to-start delays for the two delayed SUC readers: R10 (z-reader, feeds
-        the SUC) and R11 (y-reader, feeds the IS-core). Both gate a consumer behind a producer that
-        writes its output in a per-24xL-tile (seqLen x dInnerUnroll) scrambled order, so a tile is
-        the dependency unit. The two readers use DIFFERENT models because their consumer/producer
-        rates differ
-
-        Returned in gauge units: R10 in osCore tiles, R11 in SUC-output elements.
-        """
-        # The swizzled BC read removes the SUC front-end bottleneck, so its z consumption
-        # catches the osCore sooner: widen the release margin accordingly.
+        """Start counts of R10 (in osCore tiles) and R11 (in SUC output elements) for a launch of dInner channels."""
+        # The SUC consumes z faster with the swizzle
         MARGIN = 1.0 if self.bc_swizzle else 0.2
         seqLen_tiles = self.seqLen // self.seqLenUnroll
-        n_24L = dInner // self.dInnerUnroll  # 24xL tiles in this kernel
+        n_24L = dInner // self.dInnerUnroll  # K-steps in this launch
         gemm_total_nb_tiles = seqLen_tiles * n_24L
         gemm_cycles = gemm_total_nb_tiles * self.dModel
         suc_total_nb_elements = self.seqLen * dInner
 
-        # R10 (SUC z-reader): slower consumer, no racing -> wait one osCore window (rate model).
+        # R10 (z): at least one osCore window
         suc_delta = (gemm_cycles - suc_total_nb_elements) / self.dModel  # [osCore tiles]
         suc_safe_to_start = math.ceil(max(seqLen_tiles, suc_delta) * (1 + MARGIN))
 
-        # R11 (IS-core y-reader): row-major reads span all k-blocks -> full y must be written.
+        # R11 (y): the row-major reads need the full y
         iscore_safe_to_start = suc_total_nb_elements
 
         print(f"// DEBUG safe-to-start delays (per-tile, dInner={dInner}, n_24L={n_24L}):")
@@ -200,9 +187,7 @@ class DataGenerator(DataGeneratorBase):
     # Phase 1
     # =========================================================================
     def _build_p1_streamers(self, N_kern):
-        """Build P1 streamer bound/stride dict for K-step count N_kern (= K_i).
-        All P1 tiles use the same config; only the MODE CSR changes for the final tile.
-        """
+        """Streamers of a P1 launch with N_kern K-steps."""
         dInner_kern = N_kern * self.dInnerUnroll
         return {
             "R0": (
@@ -276,10 +261,7 @@ class DataGenerator(DataGeneratorBase):
         }
 
     def _emit_alt_bounds(self, mode_id, streamer_dict, suffix):
-        """Emit just the temporal bound (tb) arrays for an alternate K-step config
-        as `M{mode}_{streamer}_tb_{suffix}[]`. Strides/spatial-strides/enables are
-        identical to the default config so we reuse those (e.g. M1_R0_ts[]).
-        """
+        """Emit the temporal bounds of an alternate config as `M{mode}_{streamer}_tb_{suffix}[]`."""
         from datagen_base import NUM_LOOPS  # type: ignore[import]
 
         for sname, cfg in streamer_dict.items():
@@ -291,18 +273,13 @@ class DataGenerator(DataGeneratorBase):
         assert f"M{mode_id}_PHASE1" in self.kwargs, "verify mode_id"
         assert self.switchcore_width == BANKWIDTH
 
-        # All P1 tiles use the same streamer config (K_i K-steps). Non-final tiles run
-        # M28_PHASE1_NO_REQUANT; the final tile runs M1_PHASE1 — only the MODE CSR changes.
-        # The BankTransposer is gated on isCoreOutIsFinal (MambaCore.scala:370), so it only
-        # fires on the last K-step within the M1_PHASE1 invocation.
+        # All tiles use the same streamer program, only MODE differs on the last one
         K_i = self.dInner_tile // self.dInnerUnroll  # K-steps per DMA tile
 
         streamers_bulk = self._build_p1_streamers(K_i)
 
         # ---------- Buffer sizes -------------------------------------------------
-        # Full sizes are kept (used for L3 buffers / DMA copies) and we additionally
-        # emit per-tile sizes so main.c can issue per-iteration DMAs without
-        # arithmetic.
+        # Full sizes and, below, the sizes of the tiles that the DM core copies
         len_oscore_in = self.seqLen * self.dModel * FP8 // 8  # not tiled
         len_oscore_weight = self.dModel * self.dInner * FP8 // 8
         len_conv_weight = self.dInner * self.dConv * FP8 // 8
@@ -326,8 +303,7 @@ class DataGenerator(DataGeneratorBase):
         ]
         lengths, deltas = self._collect_lengths_and_deltas(specs)
 
-        # main.c places iscore_out at align256(nb_slots * L_tile * dModel) from the 2 KiB-aligned
-        # base: the swizzle-phase anchor for the bias image and the sampled check.
+        # Offset of iscore_out from the 2 KiB-aligned base, for the swizzled bias and the sampled check
         oscore_ring_bytes = self.nb_slots * (self.L_tile * self.dModel * FP8 // 8)
         self._iscore_out_p1_addr = -(-oscore_ring_bytes // 256) * 256
         if self.bc_swizzle:
@@ -340,7 +316,7 @@ class DataGenerator(DataGeneratorBase):
             "length_conv_bias_tile": len_conv_bias // nb,
             "length_conv_out_tile": len_conv_out // nb,
             "length_iscore_weight_tile": len_iscore_weight // nb,
-            # B1: oscore_in L-tiling (per-slot size, L3 stride between L-tiles, gauge ticks per L-tile).
+            # oscore_in ring: slot size, L3 stride and gauge ticks of an L-tile
             "length_oscore_in_l_tile": self.L_tile * self.dModel * FP8 // 8,
             "oscore_in_l_offset": self.L_tile * self.dModel * FP8 // 8,
             "oscore_in_l_tile_gauge_step": self.L_tile // self.seqLenUnroll,
@@ -367,8 +343,7 @@ class DataGenerator(DataGeneratorBase):
 
         self.build_mode(mode_id, streamers_bulk, scalars=scalars, test_data=test_data, tests=tests)
 
-        # iscore_out lives at swizzled addresses when bc_swizzle: emit the logical sample
-        # indices plus their swizzled twins (identity twins otherwise).
+        # Sample indices of iscore_out: logical, and as stored
         n = self.seqLen * self.xProjDim
         idx = sorted(random.randint(0, n - 1) for _ in range(NB_TEST_SAMPLES))
         base = self._iscore_out_p1_addr
@@ -376,11 +351,7 @@ class DataGenerator(DataGeneratorBase):
         self.format_vector("int32_t", "M1_test_samples_iscore_out", idx)
         self.format_vector("int32_t", "M1_test_samples_iscore_out_swz", idx_swz)
 
-        # B1: R0 lTile variant — wraps an nb_slots-slot oscore_in ring via the stride-0
-        # outer-loop trick. Bounds = [dModel, nb_slots*L_tile/seqLenUnroll, nb_l_tiles/nb_slots, K_i]:
-        #   dim0 walks dModel; dim1 walks the nb_slots adjacent slots; dim2 (stride 0) rewinds
-        #   to base for the next slot-group; dim3 (stride 0) rewinds across K-steps.
-        # Strides are identical to the bulk R0 ([s0, s1, 0, 0]) so _emit_alt_bounds reuses M1_R0_ts.
+        # R0 walks the ring: dModel, the slots, wrap (stride 0), K-steps (stride 0)
         r0_lTile = {
             "R0": (
                 [
@@ -394,7 +365,6 @@ class DataGenerator(DataGeneratorBase):
         }
         self._emit_alt_bounds(mode_id, r0_lTile, "lTile")
         self.lines_params.append(f"uint32_t L_tile = {self.L_tile};")
-        # nb_slots is emitted automatically as a params global (it is a params_in.hjson key).
 
     # =========================================================================
     # Phase 2
@@ -405,10 +375,7 @@ class DataGenerator(DataGeneratorBase):
         assert self.dtRank * FP8 % self.switchcore_width == 0, "dtRank must be divisible by switchCore elem/cc in"
         assert self.switchcore_width == BANKWIDTH, "switchcore_width must match bank width"
 
-        # P2 runs ONE kernel per DMA tile (K_i K-steps per kernel). Non-final tiles run
-        # M29_PHASE2_NO_REQUANT; the final tile runs M2_PHASE2 — HW's `isCoreOutIsFinal`
-        # gates the requant to the last K-step. No transpose in P2 (en_isCoreTranspose=0).
-        # Same bound config for both modes; only the MODE CSR changes per kernel call.
+        # One launch per tile. All tiles use the same streamer program, only MODE differs on the last one.
         N_kern = self.dInner_tile // self.dInnerUnroll  # = K_i
         dInner_kern = self.dInner_tile
 
@@ -418,8 +385,7 @@ class DataGenerator(DataGeneratorBase):
         oscore_parallel_width_d = self.seqLenUnroll * self.dInnerUnroll * FP8
         iscore_parallel_width_d = self.seqLenUnroll * self.dInnerUnroll * FP8
 
-        # Reads out a layout that is stored in convFormat, in SUC format ordering.
-        # Per-kernel we cover exactly one K-step's window count.
+        # Read a ConvFormat tensor in SUCFormat order, one K-step
         bounds_conv_to_suc = [
             (self.convUnroll * self.seqLenUnroll) // (BANKWIDTH // FP8),
             self.seqLen // self.seqLenUnroll,
@@ -434,15 +400,15 @@ class DataGenerator(DataGeneratorBase):
         ]
 
         streamers = {
-            "R0": (  # osCore in (FULL input, base ptr unchanged)
+            "R0": (  # osCore in (full)
                 [self.dModel, self.seqLen // self.seqLenUnroll, N_kern],
                 [self.seqLenUnroll * FP8 // 8, self.dModel * self.seqLenUnroll * FP8 // 8, 0],
             ),
-            "R1": (  # osCore weight (z proj, 1-K-step slice)
+            "R1": (  # osCore weight (z proj, one tile)
                 [self.downsized_dModel, self.seqLen // self.seqLenUnroll, N_kern],
                 [self.gemm_weight_width // 8, 0, self.downsized_dModel * self.gemm_weight_width // 8],
             ),
-            "R2": (  # switchCore in (FULL dt slice from iscore_out_P1, base ptr unchanged)
+            "R2": (  # switchCore in (full dt from iscore_out_P1)
                 [
                     self.dtRank * FP8 // self.switchcore_width,  # K_inner
                     self.seqLenUnroll,
@@ -481,7 +447,7 @@ class DataGenerator(DataGeneratorBase):
                 [dInner_kern * (suc_parallel_widthA // self.suc_serial_width_A)],
                 [self.suc_serial_width_A // 8],
             ),
-            "R7": (  # SUC BC (FULL, base ptr unchanged; only the irrelevant dInner-axis bound shrinks)
+            "R7": (  # SUC BC (full)
                 [
                     (2 * self.dState * FP8) // (2 * self.suc_serial_width_BC),
                     self.seqLenUnroll,
@@ -510,15 +476,15 @@ class DataGenerator(DataGeneratorBase):
                 ],
                 [self.iscore_serial_width // 8],
             ),
-            "R12": (  # iscore weight (out_proj, 1-K-step slice)
+            "R12": (  # iscore weight (out_proj, one tile)
                 [self.downsized_dModel, self.seqLen // self.seqLenUnroll, N_kern],
                 [self.gemm_weight_width // 8, 0, self.downsized_dModel * self.gemm_weight_width // 8],
             ),
-            "R13": (  # isCore psum (FULL, in-place accumulation across kernels)
+            "R13": (  # isCore psum (full)
                 [(self.seqLen // self.seqLenUnroll) * self.dModel, N_kern],
                 [self.seqLenUnroll * BF16 // 8, 0],
             ),
-            "W0": (  # osCore out (z, 1-K-step slice)
+            "W0": (  # osCore out (z, one tile)
                 [
                     (oscore_parallel_width_d // self.oscore_serial_width)
                     * (self.seqLen // self.seqLenUnroll)
@@ -526,11 +492,11 @@ class DataGenerator(DataGeneratorBase):
                 ],
                 [self.oscore_serial_width // 8],
             ),
-            "W2": (  # SUC y output (1-K-step slice, written in convFormat)
+            "W2": (  # SUC y output (one tile), in ConvFormat
                 bounds_conv_to_suc,
                 strides_conv_to_suc,
             ),
-            "W3": (  # isCore output: SAME addresses as R13 (FULL, in-place accumulation)
+            "W3": (  # isCore output (in place)
                 [(self.seqLen // self.seqLenUnroll) * self.dModel, N_kern],
                 [self.seqLenUnroll * BF16 // 8, 0],
             ),
@@ -540,7 +506,7 @@ class DataGenerator(DataGeneratorBase):
         len_oscore_in = self.seqLen * self.dModel * FP8 // 8
         len_oscore_weight = self.dModel * self.dInner * FP8 // 8
         len_z = self.seqLen * self.dInner * FP8 // 8
-        len_dt_BC = self.seqLen * self.xProjDim * FP8 // 8  # not tiled (FULL dt+BC)
+        len_dt_BC = self.seqLen * self.xProjDim * FP8 // 8  # not tiled
         len_dt_weight_1 = self.dInner * (self.dtRank // self.dtRankUnroll) * self.dConv * FP8 // 8
         len_dt_weight_2 = self.dInner * (self.dtRank // self.dtRankUnroll) * (self.dtRankUnroll - self.dConv) * FP8 // 8
         len_dt_bias = self.dInner * FP8 // 8
@@ -583,9 +549,7 @@ class DataGenerator(DataGeneratorBase):
         ]
 
         lengths, deltas = self._collect_lengths_and_deltas(specs)
-        # The R10 / R11 start counters are per-kernel-invocation; each P2 kernel call
-        # processes K_i K-steps (dInner_tile bytes of K), so compute the safe delay
-        # against that per-DMA-tile workload.
+        # R10/R11 start counts of one launch
         suc_start_cnt, iscore_start_cnt = self.get_safe_to_start_delay(self.dInner_tile)
         suc_start_cnt, iscore_start_cnt = self.resolve_safe_to_start(suc_start_cnt, iscore_start_cnt)
 
@@ -601,7 +565,7 @@ class DataGenerator(DataGeneratorBase):
             "length_D_tile": len_D // nb,
             "length_y_tile": len_y // nb,
             "length_iscore_weight_tile": len_iscore_weight // nb,
-            # B1: oscore_in L-tiling (same as P1 — oscore_in is the shared x input).
+            # oscore_in ring, as in P1
             "length_oscore_in_l_tile": self.L_tile * self.dModel * FP8 // 8,
             "oscore_in_l_offset": self.L_tile * self.dModel * FP8 // 8,
             "oscore_in_l_tile_gauge_step": self.L_tile // self.seqLenUnroll,
@@ -646,8 +610,7 @@ class DataGenerator(DataGeneratorBase):
 
         self.build_mode(mode_id, streamers, scalars=scalars, test_data=test_data, tests=tests)
 
-        # B1: R0 lTile variant for P2 (oscore_in / z-projection input). Same stride-0
-        # nb_slots-slot ring as P1; strides identical to the bulk M2_R0_ts.
+        # R0 walks the ring, as in P1
         r0_lTile = {
             "R0": (
                 [

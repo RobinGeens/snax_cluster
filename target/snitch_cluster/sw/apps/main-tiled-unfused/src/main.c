@@ -3,14 +3,13 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// main-tiled without layer fusion: Phase 2 runs its three stages one after another over all tiles,
-// with z and y through L3. See docs/dataflow/04_mamba_main.md §main-tiled-unfused for the dataflow.
+// main-tiled without layer fusion. See docs/dataflow/04_mamba_main.md "main-tiled-unfused".
 
 #include "helper.c"
 #include "snax-simbacore-lib.h"
 
 // Streamer program of tile t in Phase 2 pass p (0: osCore z, 1: switchCore+SUC y, 2: isCore out).
-// The other passes' ports are off (zero outer temporal bound). Slots alternate per tile.
+// The other passes' ports are off (temporal bound 0). Slots alternate per tile.
 static void set_p2_tile(int p, uint32_t t, uint8_t* const* ow, uint8_t* const* dw1, uint8_t* const* dw2,
                         uint8_t* const* db, uint8_t* const* A, uint8_t* const* D, uint8_t* const* iw,
                         uint8_t* const* x, uint8_t* const* z, uint8_t* const* y) {
@@ -52,10 +51,7 @@ static void set_p2_tile(int p, uint32_t t, uint8_t* const* ow, uint8_t* const* d
 int test_phase1_and_2() {
     int err = 0;
 
-    // ---- L3 staging buffers. Reserve 16 KiB at the L3 base to skip putc_buffer
-    // (see memory note about snrt_l3alloc/putc_buffer overlap).
-    //   conv_out_l3 : P1 spills here, P2 fetches into x_tile slots.
-    //   z_l3, y_l3  : P2 spills here per-tile (z and y stay tile-sized in TCDM, full in L3).
+    // ---- L3 buffers, behind the reserved putc_buffer region
     static uint8_t* ptr_conv_out_l3 = NULL;
     static uint8_t* ptr_z_l3        = NULL;
     static uint8_t* ptr_y_l3        = NULL;
@@ -67,8 +63,7 @@ int test_phase1_and_2() {
     }
     snrt_cluster_hw_barrier();
 
-    // ---- FULL TCDM buffers. Base aligned to the swizzle key period so datagen's
-    // bc_swizzle phase anchor (iscore_out at base + align256(M1_length_oscore_in)) holds.
+    // ---- Full TCDM buffers. The datagen swizzles iscore_out for a 2 KiB-aligned base.
     void* tcdm_base_ptr = (void*)(((uintptr_t)snrt_l1_next() + 2047u) & ~(uintptr_t)2047u);
 
     uint8_t* ptr_oscore_in = (uint8_t*)tcdm_base_ptr;
@@ -137,8 +132,7 @@ int test_phase1_and_2() {
         _ALIGN64(ptr_iscore_weight_P2[1] + M2_length_iscore_weight_tile),
         _ALIGN64(_ALIGN64(ptr_iscore_weight_P2[1] + M2_length_iscore_weight_tile) + M2_length_x_tile),
     };
-    // z_tile and y_tile ping-pong: written by W0/W2 in one launch, read by R10/R11 one launch
-    // later (and spilled to L3 during that launch).
+    // z_tile and y_tile slots: output of one pass, input of the next
     uint8_t* ptr_z_tile[2] = {
         _ALIGN64(ptr_x_tile[1] + M2_length_x_tile),
         _ALIGN64(_ALIGN64(ptr_x_tile[1] + M2_length_x_tile) + M2_length_z_tile),
@@ -175,7 +169,7 @@ int test_phase1_and_2() {
         set_simbacore_csr(M28_PHASE1_NO_REQUANT, seqLen, dModel, M1_dInner_tile, dtRank, xProjDim);
     }
 
-    // Preload Phase 1 non-tiled inputs. Bias goes into the psum buffer (where R13 reads).
+    // Load the full Phase 1 inputs, the bias into the psum buffer
     if (snrt_is_dm_core()) {
         snrt_dma_start_1d(ptr_oscore_in, M1_oscore_in, M1_length_oscore_in);
         snrt_dma_start_1d(ptr_iscore_out_P1, M1_iscore_bias, M1_length_iscore_out);
@@ -208,11 +202,7 @@ int test_phase1_and_2() {
             uint32_t tile      = i - 1;
             bool is_final_tile = (tile == nb_tiles - 1);
 
-            // Tile 0: base ptrs set by initial setup. Tile > 0: preloaded in prev iter.
-            // Final tile: same streamer config, only MODE changes.
-            // The BankTransposer is gated on isCoreOutIsFinal, so it only fires on the
-            // last K-step within the M1_PHASE1 invocation. Intermediate psum accumulation
-            // uses standard layout and the same buffer is safe for both R13 and W3.
+            // Only the final tile requantises and transposes
             if (is_final_tile) write_csr(MODE, M1_PHASE1);
             _set_streamer_start();
             _set_simbacore_start();
@@ -264,8 +254,8 @@ int test_phase1_and_2() {
     /////////////////////////////////
     //////// Phase 2 ////////////////
     /////////////////////////////////
-    // Pass 0: osCore z -> L3. Pass 1: switchCore+SUC y (x and z from L3) -> L3. Pass 2: isCore out (y from L3).
-    // Each pass pipelines like Phase 1: load tile i, launch tile i-1, spill tile i-2.
+    // Pass 0: osCore. Pass 1: switchCore+SUC. Pass 2: isCore.
+    // Iteration i: load tile i (DM core), compute tile i-1 (core 0), spill tile i-2 (DM core)
 
     if (snrt_global_core_idx() == 0) {
         set_streamer_phase2((uint32_t)ptr_oscore_in, (uint32_t)ptr_oscore_weight_P2[0], (uint32_t)ptr_z_tile[0],
@@ -336,7 +326,7 @@ int test_phase1_and_2() {
                 write_csr(DELAYED_START_READER_10, 0);
                 write_csr(DELAYED_START_READER_11, 0);
 
-                // Next tile's streamer program (latched at its START) while HW computes.
+                // Preload the streamer program of the next tile
                 if (t + 1 < nb_tiles)
                     set_p2_tile(p, t + 1, ptr_oscore_weight_P2, ptr_dt_weight_1, ptr_dt_weight_2, ptr_dt_bias, ptr_A,
                                 ptr_D, ptr_iscore_weight_P2, ptr_x_tile, ptr_z_tile, ptr_y_tile);
@@ -367,15 +357,13 @@ int test_phase1_and_2() {
         printf("[%d cc] Snitch elapsed time: %u cycles\n", end_cycles, end_cycles - start_cycles);
         printf("DMA latency hiding: P1=%s\n", _p1_dma_done < _p1_compute_done ? "ok" : "STALL");
 
-        // P1 outputs (inputs to P2/SUC) — checking these first isolates whether bad y
-        // is caused by bad x (= conv_out) or bad dt+BC (= iscore_out_P1) rather than a SUC bug.
+        // P1 outputs
         err += check_result_sample(ptr_conv_out_l3, M1_conv_out, M1_test_samples_conv_out,  //
                                    nb_test_samples, "P1 conv_out (= P2 x, from L3)");
         err += check_result_sample_swz(ptr_iscore_out_P1, M1_iscore_out, M1_test_samples_iscore_out,
                                        M1_test_samples_iscore_out_swz, nb_test_samples, "P1 iscore_out (= P2 dt+BC)");
 
-        // z and y now live in L3 (P2 spills them per-tile). check_result_sample reads via
-        // AXI directly from L3 — slow per-byte, but only 25 samples, so cost is negligible.
+        // z and y, from L3
         err += check_result_sample(ptr_z_l3, M2_oscore_expected, M2_test_samples_z,  //
                                    nb_test_samples, "z (osCore out)");
         err += check_result_sample(ptr_y_l3, M2_suc_expected, M2_test_samples_y,  //

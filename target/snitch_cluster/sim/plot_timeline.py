@@ -1,29 +1,13 @@
 #!/usr/bin/env python3
-"""Plot a per-engine activity timeline from the memsim cycle-accurate model.
+"""Plot the timeline that memsim writes with --timeline. See docs/memsim.md "Timeline".
 
 Usage:
   plot_timeline.py <app.elf> [-o out.png]      # run memsim, then plot
   plot_timeline.py --csv timeline.csv [-o out.png]
 
-Draws one row per hardware engine (OSCORE, ISCORE, SUC, switchCore, DMA) with the
-cycle count on the x-axis, shading each cycle window the engine is active — so you can
-see *when* and *how long* each module runs on the schedule.
-
-Each row is annotated with its average hardware utilization: of the cycles the module
-was active, how much real work it did. Utilization = ideal / actual, where `ideal` is
-the shortest possible cycle count for that block's compute (its MAC-group count at peak,
-conflict- and drain-free) and `actual` is the time the block actually took. A conflict-
-free array is ~100%; the SUC's bank conflict pulls it down (~57% at bc_pad=0); a GEMM's
-output drain and the DMA first-beat latency also drop it below 100%.
-
-If memsim also wrote the per-cycle FIFO CSV next to the timeline (`<name>.fifo.csv`, one
-row per cycle, one column per streamer port), a second subplot is added to the SAME figure,
-sharing the cycle x-axis: the streamer-FIFO fullness over time (y = elements in the FIFO),
-one coloured line per FIFO, readers solid and writers dotted. Living in timeline.png means it
-shows up wherever the timeline does (e.g. the batch-run report) with no extra wiring.
-
-The windows + ideal counts come from `memsim --timeline <csv>` (see src/world.cpp); the
-timing model itself is documented in target/snitch_cluster/sim/docs/memsim.md.
+One row per engine shows when it is active and its average utilization (ideal / active cycles). Below are
+the TCDM bandwidth and, if memsim wrote their CSVs next to the timeline, the occupancy of the streamer
+FIFOs and the safe-to-start sweep.
 """
 import argparse
 import csv
@@ -50,18 +34,12 @@ ENGINES = [
     ("DMA", "#7f7f7f"),
 ]
 
-# TCDM peak = 32 banks x 1 narrow (8-byte) access per cycle. The bandwidth line below the
-# engine rows shows the combined streamer + DMA word demand as a fraction of this.
+# TCDM peak: 32 banks x one 8-byte access per cycle
 TCDM_PEAK_WORDS_PER_CYC = 32
 
 
 def split_label(raw):
-    """Turn a timeline filename into (app, params_str) for the title.
-
-    Batch filenames look like `<app>__<tag>.timeline.csv`, where <tag> crams every
-    override together with underscores (`bc_pad_banks0_dModel384_...`). For a clean
-    title we keep the app name and, lacking the real key/value split, hand back the
-    raw tag (callers that know the overrides pass them explicitly via --params)."""
+    """Split a timeline filename `<app>__<tag>.timeline.csv` into (app, tag) for the title."""
     base = raw
     for suf in (".timeline.csv", ".timeline.png", ".timeline", ".csv", ".elf"):
         if base.endswith(suf):
@@ -89,8 +67,7 @@ def run_memsim(elf, csv_path):
 
 
 def load_segments(csv_path):
-    # per engine: list of (start, end, ideal); plus TCDM traffic: list of (start, end, words);
-    # plus optimal safe-to-start delays (S2S_R10/S2S_R11 metadata rows: start=optimal, end=total).
+    # Per engine and for the TCDM: a list of (start, end, ideal or words). Per gate: the (optimal, total) start counts.
     segs = {name: [] for name, _ in ENGINES}
     tcdm = []
     s2s = {}
@@ -108,11 +85,9 @@ def load_segments(csv_path):
 
 
 def bandwidth_curve(tcdm_segs, peak):
-    """Piecewise-constant TCDM bandwidth % over time.
+    """Piecewise-constant TCDM bandwidth in % of `peak`: the points (xs, ys) of a step line and the average.
 
-    Each segment spreads its `words` uniformly over [start,end] (rate = words/(end-start));
-    overlapping segments (e.g. DMA during compute) sum. Returns (xs, ys, avg_pct) where
-    (xs,ys) are step-line points in % and avg_pct is total words / total span / peak.
+    The words of a segment are spread evenly over it, and overlapping segments add up.
     """
     if not tcdm_segs:
         return [], [], 0.0
@@ -131,11 +106,7 @@ def bandwidth_curve(tcdm_segs, peak):
 
 
 def summarize(intervals):
-    """Merge overlapping bars (for drawing) and total actual/ideal cycles (for utilization).
-
-    Returns (merged_bars, active_cycles, ideal_cycles). Each block keeps its own ideal floor,
-    so utilization = ideal_cycles / active_cycles is the average over the engine's active time.
-    """
+    """Return the merged bars to draw, the active cycles and the ideal cycles of an engine."""
     if not intervals:
         return [], 0, 0
     active = sum(e - s for s, e, _ in intervals)  # blocks per engine are disjoint in time
@@ -151,28 +122,21 @@ def summarize(intervals):
 
 
 def fifo_csv_path(timeline_csv):
-    """Per-cycle FIFO CSV that memsim writes next to the timeline CSV (main.cpp uses the
-    same rule: strip a trailing `.csv`, append `.fifo.csv`)."""
+    """FIFO CSV that memsim writes next to the timeline CSV."""
     base = timeline_csv[:-4] if timeline_csv.endswith(".csv") else timeline_csv
     return base + ".fifo.csv"
 
 
-# A run of tens/hundreds of thousands of cycles drawn at ~1 px/cycle turns the per-cycle FIFO
-# push/pop sawtooth into a solid colour band. Block-average the occupancy into this many bins
-# across the run so the lines stay readable; the bin width (= smoothing horizon) therefore scales
-# with total runtime. Small runs (span <= this) keep bin width 1 = the exact per-cycle trace.
+# Long runs are averaged into this many bins, because the push/pop sawtooth would fill a solid band. Short runs keep the
+# per-cycle trace.
 FIFO_TARGET_BINS = 500
 
 
 def load_fifo(path, target_bins=FIFO_TARGET_BINS):
-    """Read the wide FIFO CSV (`cycle,R0..R13,W0..W3`) into (x, {port: y}, bin_width).
+    """Read the FIFO CSV (`cycle,R0..R13,W0..W3`) into (x, {port: occupancy}, bin_width), without the unused ports.
 
-    -1 (port idle/absent that cycle) is dropped from the average so a line shows only while its port
-    is live. For long runs the per-cycle occupancy is averaged into fixed cycle-width bins (bin_width =
-    max(1, span/target_bins)) — the mean fullness per bin — so the rapid sawtooth becomes a readable
-    curve; a bin with no live samples for a port is NaN so its line breaks across idle stretches. When
-    the run is short enough that bin_width == 1 this is the exact per-cycle trace (with gap breaks).
-    Only ports that are ever active are returned."""
+    The mean of a bin leaves out the cycles in which the port is idle (-1). NaN breaks a line where a port has no
+    data."""
     with open(path) as f:
         rd = csv.reader(f)
         ports = next(rd)[1:]
@@ -181,14 +145,14 @@ def load_fifo(path, target_bins=FIFO_TARGET_BINS):
         return None, {}, 1
     data = np.array(rows, dtype=np.int64)
     cyc, vals = data[:, 0], data[:, 1:].astype(float)
-    vals[vals < 0] = np.nan  # port idle that cycle -> excluded from the mean
+    vals[vals < 0] = np.nan  # port idle
     active = [i for i in range(vals.shape[1]) if np.isfinite(vals[:, i]).any()]
     if not active:
         return None, {}, 1
     cyc0, cyc1 = int(cyc[0]), int(cyc[-1])
     span = cyc1 - cyc0
     bw = max(1, span // target_bins)
-    if bw <= 1:  # short run: exact per-cycle trace, NaN-break the idle gaps so lines don't bridge them
+    if bw <= 1:  # short run: per-cycle trace
         x = cyc.astype(float)
         ins = np.where(np.diff(cyc) > 1)[0] + 1
         series = {}
@@ -198,7 +162,7 @@ def load_fifo(path, target_bins=FIFO_TARGET_BINS):
         if ins.size:
             x = np.insert(x, ins, np.nan)
         return x, series, 1
-    # long run: mean occupancy per cycle-bin (np.bincount sum/count, NaN where a port has no samples)
+    # long run: mean per bin
     b = ((cyc - cyc0) // bw).astype(np.int64)
     nbins = int(b[-1]) + 1
     xs = cyc0 + (np.arange(nbins) + 0.5) * bw
@@ -213,12 +177,7 @@ def load_fifo(path, target_bins=FIFO_TARGET_BINS):
 
 
 def draw_fifo(ax, path):
-    """Draw the streamer-FIFO occupancy onto `ax` (the timeline's lower subplot, sharing the cycle
-    x-axis): y = elements in the FIFO, one thin coloured line per FIFO (port), readers solid and writers
-    dotted. Both are the physical occupancy (0..depth): readers = landed-not-consumed data-FIFO entries;
-    writers = produced-not-drained output entries (the model back-pressures the core when the writer FIFO
-    is full, so it never exceeds depth). For long runs the per-cycle trace is averaged into cycle-bins
-    (see load_fifo) to stay legible. Returns the bin width (>=1) if drawn, else 0."""
+    """Draw the occupancy of the streamer FIFOs, one line per port. Returns the bin width, or 0 if nothing was drawn."""
     x, series, bw = load_fifo(path)
     if x is None or not series:
         return 0
@@ -237,17 +196,14 @@ def draw_fifo(ax, path):
 
 
 def s2s_csv_path(timeline_csv):
-    """Safe-to-start sweep CSV memsim writes next to the timeline CSV (main.cpp: strip a trailing
-    `.csv`, append `.s2s.csv`)."""
+    """Safe-to-start sweep CSV that memsim writes next to the timeline CSV."""
     base = timeline_csv[:-4] if timeline_csv.endswith(".csv") else timeline_csv
     return base + ".s2s.csv"
 
 
 def load_s2s_sweep(path):
-    """Read the S2S sweep CSV (`gate,value,stale,optimal,total`) into ({R10:[(v,stale)]}, opt, tot).
-
-    Two gates: R10 (z, osCore->SUC) and R11 (y, SUC->isCore). Each row is one gate value with the
-    predicted read-before-write count at that release point. optimal/total are repeated per row."""
+    """Read the sweep CSV (`gate,value,stale,optimal,total`) into the (value, stale) points, the optimal start count and
+    the total count of each gate."""
     curves = {"R10": [], "R11": []}
     opt, tot = {}, {}
     with open(path) as f:
@@ -259,17 +215,13 @@ def load_s2s_sweep(path):
     return curves, opt, tot
 
 
-# R10 (z-gate) and R11 (y-gate) live on the same y-axis (predicted stale reads) but on two very
-# differently scaled x-axes (R10 ~ tens of osCore tiles; R11 ~ thousands of y-elements). R11 is the
-# primary (bottom) axis, R10 a twinned top axis.
+# The gates share the y-axis. R11 has the bottom x-axis and R10, which counts in much larger steps, one at the top.
 S2S_C10, S2S_C11 = "#ff7f0e", "#1f4e79"
 
 
 def draw_s2s(ax, curves, opt, tot):
-    """Draw the safe-to-start hazard curves onto `ax`: y = predicted read-before-write count, x =
-    release gate. R11 (y, SUC->isCore) on the bottom axis, R10 (z, osCore->SUC) on a twinned top axis
-    (different scale, same y). Optimal release for each gate marked with a dashed vline. Returns True
-    if anything was drawn."""
+    """Draw the predicted stale reads over the start count, with a dashed line at the optimum of each gate. Returns
+    whether anything was drawn."""
     r11 = curves.get("R11") or []
     r10 = curves.get("R10") or []
     if not r11 and not r10:
@@ -341,16 +293,12 @@ def main():
     t0, t1 = min(starts), max(ends)
     span = t1 - t0 or 1
 
-    # The TCDM bandwidth gets its own row below DMA: a 0-100% line drawn inside a band of
-    # height BW_H, with reference gridlines at 0/50/100%.
+    # TCDM bandwidth: a row below the engines, with a 0-100% line in a band of height BW_H
     BW_BASE, BW_H = -1.8, 1.0
-    # If memsim emitted the per-cycle FIFO CSV next to the timeline, draw the streamer-FIFO occupancy
-    # as a second subplot sharing the cycle x-axis -> it lands inside the same timeline.png the batch
-    # report already links, so no separate figure / report column is needed.
+    # FIFO occupancy: second subplot, on the same cycle axis
     fifo_path = fifo_csv_path(csv_path)
     have_fifo = os.path.exists(fifo_path)
-    # Safe-to-start sweep subplot (independent gate x-axes, NOT the cycle axis): added as the bottom
-    # row, full width, whenever memsim emitted the .s2s.csv.
+    # Safe-to-start sweep: bottom subplot, with axes of its own
     s2s_path = s2s_csv_path(csv_path)
     s2s_curves, s2s_opt, s2s_tot = load_s2s_sweep(s2s_path) if os.path.exists(s2s_path) else ({}, {}, {})
     have_s2s = bool(s2s_curves.get("R10") or s2s_curves.get("R11"))
@@ -363,7 +311,7 @@ def main():
     ax_fifo = fig.add_subplot(gs[row, 0], sharex=ax) if have_fifo else None
     if have_fifo:
         row += 1
-    ax_s2s = fig.add_subplot(gs[row, 0]) if have_s2s else None  # own gate axes, not shared with cycle x
+    ax_s2s = fig.add_subplot(gs[row, 0]) if have_s2s else None
     yticks, ylabels = [], []
     for i, (name, color) in enumerate(ENGINES):
         y = len(ENGINES) - 1 - i  # OSCORE on top
@@ -451,8 +399,7 @@ def main():
     if ax_s2s is not None:
         draw_s2s(ax_s2s, s2s_curves, s2s_opt, s2s_tot)
 
-    # gridspec hspace is set explicitly (twiny top labels need the room); keep it rather than letting
-    # tight_layout recompute the row spacing — just reserve the bottom strip for the FIFO note.
+    # No tight_layout: it would override hspace, which the labels of the top axis need
     fig.subplots_adjust(left=0.07, right=0.985, top=0.93, bottom=0.06 if (bw or ax_s2s is not None) else 0.04)
     fig.savefig(out, dpi=130)
     print(f"wrote {out}")

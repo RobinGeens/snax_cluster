@@ -5,9 +5,7 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# 4-way partitioned EinFFT (L = L1 * L2 * L3 * L4). Un-tiled (all buffers resident),
-# used to bring up / validate the 4-partition kernel with per-stage golden checks.
-# See docs/dataflow/05_fft.md.
+# Un-tiled 4-way partitioned FFT (L = L1 * L2 * L3 * L4). See docs/dataflow/05_fft.md.
 
 import pathlib
 import sys
@@ -88,22 +86,19 @@ class DataGenerator(DataGeneratorBase):
         psum3 = ([M_3 * N_3, K_3], [cd_w // 8, 0])
         psum4 = ([M_4 * N_4, K_4], [cd_w // 8, 0])
 
-        # cmul2 (twiddle2) trailing axis m34 = L3*L4 spans n_m34 SIMD vectors of 16 lanes.
+        # The trailing axis m34 = L3*L4 of cmul2 spans n_m34 SIMD vectors
         assert L34 % slu == 0, f"L3*L4 ({L34}) must be a multiple of {slu}"
         n_m34 = L34 // slu
 
-        # Bank-transpose constants (FP8 in, BANKWIDTH=64): elemPerBank = 8, numBanks = 2,
-        # matrix_bytes = slu*BANK. A SIMD CMul group reads 16 consecutive chip-columns at fixed
-        # k1 from the bank-transposed partition output; the k1 index is split lo/hi by the
-        # transpose (bank = k1 % numBanks, colGroup = k1 // numBanks). Assumes L1 == seqLenUnroll.
+        # The bank transpose splits k1 into the bank (k1 % num_banks) and the column group (k1 // num_banks)
         elem_per_bank = BANK_BYTES
         num_banks = slu // elem_per_bank
         matrix_bytes = slu * BANK_BYTES
         assert L1 == slu, f"cmul descriptors derived for L1 == seqLenUnroll ({slu}); got L1={L1}"
 
-        # cmul3 (twiddles3): partition3 row = k3, trailing axis m4 = L4. Two regimes.
+        # cmul3 streamers, at a fixed a = k1*L2 + k2
         if L4 >= slu:
-            # group = 16 consecutive m4 (=col3) at fixed (a=k1*L2+k2, k3); same form as cmul2.
+            # A SIMD group is 16 consecutive m4 of one k3
             r7_6 = (
                 [L4 // slu, L3, L1 * L2, 1],
                 [num_banks * matrix_bytes, elem_per_bank, (L4 // elem_per_bank) * matrix_bytes, 0],
@@ -111,7 +106,7 @@ class DataGenerator(DataGeneratorBase):
             )
             r13_6 = ([L4 // slu, L3, L1 * L2, 1], [2 * slu, 2 * L4, 0, 0])
         else:
-            # L4 < slu: a SIMD group spans (slu//L4) consecutive k3 rows x L4 m4 (bring-up, L4=8).
+            # A SIMD group is the L4 values of m4 for slu // L4 consecutive k3
             kpg = slu // L4  # k3 per group
             r7_6 = (
                 [L3 // kpg, L1 * L2, 1, 1],
@@ -126,8 +121,7 @@ class DataGenerator(DataGeneratorBase):
             "R12_1": ([dN_1, M_1, K_1], [b_in_width // 8, 0, dN_1 * b_in_width // 8]),
             "R13_1": psum1,
             "W3_1": psum1,
-            # ---- Step 2: hadamard 1 (CMul, chip layout). Cycle (inner->outer): chip_col_group
-            # (incl d), k1_lo (=k1%numBanks), k1_hi (=k1//numBanks). ----
+            # ---- Step 2: hadamard 1 (CMul). Cycle order (inner->outer): column group (incl. d), k1_lo, k1_hi ----
             "R7_2": (
                 [L2 * L34 * dModel // slu, num_banks, L1 // num_banks, 1],
                 [num_banks * matrix_bytes, elem_per_bank, num_banks * elem_per_bank, 0],
@@ -138,8 +132,7 @@ class DataGenerator(DataGeneratorBase):
                 [2 * slu, 2 * L2 * L34, 0, 0],
             ),
             "W3_2": ([2 * L * dModel * FP8 // (2 * suc_bc)], [4 * BANK_BYTES]),
-            # ---- Step 2B: reorder 1 (NOOP). Block-swap deinterleave (R7 ss=[2*BANK, BANK],
-            # W3 sequential) into partition2's [re, im] K-tiles. ----
+            # ---- Step 2B: reorder 1 (NOOP deinterleave into the [re, im] K-tiles of partition 2) ----
             "R7_2B": (
                 [L * dModel // slu, 1, 1, 1],
                 [4 * BANK_BYTES, 0, 0, 0],
@@ -151,8 +144,7 @@ class DataGenerator(DataGeneratorBase):
             "R12_3": ([dN_2, M_2, K_2], [b_in_width // 8, 0, dN_2 * b_in_width // 8]),
             "R13_3": psum2,
             "W3_3": psum2,
-            # ---- Step 4: hadamard 2 (CMul, twiddles2). Cycle (inner->outer): m34_grp, k2, k1.
-            # Assumes L34 >= slu. ----
+            # ---- Step 4: hadamard 2 (CMul with twiddles2). Cycle order (inner->outer): m34 group, k2, k1 ----
             "R7_4": (
                 [L34 // slu, L2, L1, 1],
                 [num_banks * matrix_bytes, elem_per_bank, (L34 // elem_per_bank) * matrix_bytes, 0],
@@ -163,26 +155,16 @@ class DataGenerator(DataGeneratorBase):
                 [2 * slu, 2 * L34, 0, 0],
             ),
             "W3_4": ([2 * L * dModel * FP8 // (2 * suc_bc)], [4 * BANK_BYTES]),
-            # ---- Step 4B: reorder 2 (NOOP). Plain block-swap deinterleave (m3 already contiguous
-            # under the contraction-order chip layout). ----
-            "R7_4B": (
-                [L * dModel // slu, 1, 1, 1],
-                [4 * BANK_BYTES, 0, 0, 0],
-                [2 * BANK_BYTES, BANK_BYTES],
-            ),
-            "W3_4B": ([2 * L * dModel * FP8 // (2 * suc_bc)], [4 * BANK_BYTES]),
             # ---- Step 5: partition 3 (bank-transposed) ----
             "R11_5": ([2 * L3 * 2 * L3p * FP8 // iscore_serial_width], [iscore_serial_width // 8]),
             "R12_5": ([dN_3, M_3, K_3], [b_in_width // 8, 0, dN_3 * b_in_width // 8]),
             "R13_5": psum3,
             "W3_5": psum3,
-            # ---- Step 6: hadamard 3 (CMul, twiddles3). Group = m4 (+k3 if L4<slu) at fixed a;
-            # r7_6/r13_6 computed above (two regimes for L4>=slu). ----
+            # ---- Step 6: hadamard 3 (CMul with twiddles3) ----
             "R7_6": r7_6,
             "R13_6": r13_6,
             "W3_6": ([2 * L * dModel * FP8 // (2 * suc_bc)], [4 * BANK_BYTES]),
-            # ---- Step 6B: reorder 3 (NOOP). Block-swap deinterleave into partition4's
-            # [re, im] K-tiles. ----
+            # ---- Step 6B: reorder 3 (NOOP deinterleave into the [re, im] K-tiles of partition 4) ----
             "R7_6B": (
                 [L * dModel // slu, 1, 1, 1],
                 [4 * BANK_BYTES, 0, 0, 0],

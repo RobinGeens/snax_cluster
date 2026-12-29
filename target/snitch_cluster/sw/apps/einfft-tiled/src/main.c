@@ -3,25 +3,14 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// Tiled EinFFT with per-tile fuse.
-//   - The N (= D/4 output-channel) axis is tiled. The four per-tile matmuls are run as
-//     two concat OSGEMMs that share an activation (x_re @ [W_re|W_im] = [rr|ri], and
-//     x_im @ [W_re|W_im] = [ir|ii]), then the SIMD fuse runs for that tile. The OS-core
-//     scratch (out_A/out_B), BF16 staging, and output buffers only ever hold one tile,
-//     so large (L, dModel) fit in TCDM. The concat keeps every OSGEMM at N>=2 (the HW
-//     requirement) with no wasted compute, even at dModel=96 where each matmul is N=1.
-//   - Weight tiles are prefetched one tile ahead (ping-pong); W_re and W_im are packed
-//     adjacently so the concat OSGEMM reads them as one weight.
-//   - Output tiles are spilled to L3 one tile behind (depth-2 ping-pong),
-//     overlapping the spill DMA with the next tile's compute.
+// N-tiled EinFFT MLP on the OS-core with a SIMD fuse per tile. See docs/dataflow/06_einfft_mlp.md.
 
 #include "data.h"
 #include "snax-simbacore-lib.h"
 
 #define _ALIGN64(p) ((uint8_t*)(((uintptr_t)(p) + 63u) & ~(uintptr_t)63u))
 
-// Restore R13 to a safe disabled state: the bias walk leaves zero temporal strides,
-// and the stride-zero bug would turn the next launch's bound0=0 disable into bound=1.
+// Disable R13 and overwrite the zero strides of the bias walk: with stride 0 the AGU takes bound 0 as bound 1.
 static inline void r13_safe_disable(void) {
     write_csr(S_STRIDE_BASE_READER_13, 1);
     write_csr(T_BOUND_BASE_READER_13 + 0, 0);
@@ -53,11 +42,11 @@ int main(void) {
     void* tcdm_base_ptr = snrt_l1_next();
 
     // ---- TCDM allocation ------------------------------------------------
-    // x stays FULL per branch (reused by every N-tile).
+    // x of one branch
     uint8_t* ptr_x_re_b = (uint8_t*)tcdm_base_ptr;
     uint8_t* ptr_x_im_b = _ALIGN64(ptr_x_re_b + M3_length_x_branch);
 
-    // Mini bias: FULL per branch, double-buffered.
+    // Expanded bias of one branch, double-buffered
     uint16_t* ptr_b_re_pp[2];
     uint16_t* ptr_b_im_pp[2];
     ptr_b_re_pp[0] = (uint16_t*)_ALIGN64(ptr_x_im_b + M3_length_x_branch);
@@ -65,7 +54,7 @@ int main(void) {
     ptr_b_im_pp[0] = (uint16_t*)_ALIGN64((uint8_t*)ptr_b_re_pp[1] + M3_length_bias_mini_branch);
     ptr_b_im_pp[1] = (uint16_t*)_ALIGN64((uint8_t*)ptr_b_im_pp[0] + M3_length_bias_mini_branch);
 
-    // Output: TILE-sized, double-buffered (spill overlap).
+    // Output tile, double-buffered
     uint8_t* ptr_out_re_pp[2];
     uint8_t* ptr_out_im_pp[2];
     ptr_out_re_pp[0] = _ALIGN64((uint8_t*)ptr_b_im_pp[1] + M3_length_bias_mini_branch);
@@ -75,19 +64,16 @@ int main(void) {
 
     uint8_t* p_after = _ALIGN64(ptr_out_im_pp[1] + M3_length_d_tile);
 
-    // L3-form bias (one row per d3 block), replicated into the mini bias in TCDM.
+    // Bias as stored in L3, one row per d3 block
     uint8_t* ptr_b_re_cmp = p_after;
     uint8_t* ptr_b_im_cmp = _ALIGN64(ptr_b_re_cmp + M3_length_bias_cmp_branch);
     p_after               = _ALIGN64(ptr_b_im_cmp + M3_length_bias_cmp_branch);
 
-    // Combined weight ping-pong: each buffer holds [W_re_tile | W_im_tile] adjacently, so the
-    // OSGEMM reads them as one N_cat = 2*N_t weight (flattenB is N-tile-major). The DMA fills
-    // the W_re half at +0 and the W_im half at +M3_length_w_branch_tile.
+    // Weight tile [W_re | W_im], double-buffered
     uint8_t* ptr_W_pp[2] = {p_after, _ALIGN64(p_after + M3_length_w_cat_tile)};
     p_after              = _ALIGN64(ptr_W_pp[1] + M3_length_w_cat_tile);
 
-    // OS-core scratches: each concat OSGEMM writes two real sub-tiles (no wasted compute).
-    //   out_A = [rr | ri]  (= x_re @ [W_re|W_im])    out_B = [ir | ii]  (= x_im @ [W_re|W_im])
+    // OS-core outputs: out_A = [rr | ri], out_B = [ir | ii]
     uint8_t* ptr_outA    = p_after;
     p_after              = _ALIGN64(p_after + M3_length_d_cat);
     uint8_t* ptr_outB    = p_after;
@@ -123,21 +109,20 @@ int main(void) {
             uint8_t* w_re_b_l3 = layer_w_re_l3 + b * M3_length_w_branch;
             uint8_t* w_im_b_l3 = layer_w_im_l3 + b * M3_length_w_branch;
 
-            // Pipelined tile loop: iter i DMAs weight tile i; compute core
-            // processes tile (i-1); DM spills output of tile (i-2).
+            // Iteration i: load weight tile i, compute tile i-1, spill tile i-2
             for (uint32_t i = 0; i < nb_tiles + 1; i++) {
                 int buf = i & 1;
 
                 if (snrt_is_dm_core()) {
                     if (i < nb_tiles) {
-                        // Pack [W_re_tile | W_im_tile] into the combined buffer for the concat OSGEMM.
+                        // Weight tile [W_re | W_im]
                         snrt_dma_start_1d(ptr_W_pp[buf], w_re_b_l3 + i * M3_length_w_branch_tile,
                                           M3_length_w_branch_tile);
                         snrt_dma_start_1d(ptr_W_pp[buf] + M3_length_w_branch_tile,
                                           w_im_b_l3 + i * M3_length_w_branch_tile, M3_length_w_branch_tile);
                     }
 
-                    // Branch input x + bias (loaded once at this branch's first iter).
+                    // x and bias of the branch
                     if (i == 0) {
                         snrt_dma_start_1d(ptr_x_re_b, layer_x_re_l3 + b * M3_length_x_branch, M3_length_x_branch);
                         snrt_dma_start_1d(ptr_x_im_b, layer_x_im_l3 + b * M3_length_x_branch, M3_length_x_branch);
@@ -145,7 +130,7 @@ int main(void) {
                                           M3_length_bias_cmp_branch);
                         snrt_dma_start_1d(ptr_b_im_cmp, layer_b_im_l3 + b * M3_length_bias_cmp_branch,
                                           M3_length_bias_cmp_branch);
-                        // Each d3 block's row repeated over the L/Mu windows (TCDM to TCDM, source held).
+                        // Repeat the bias row of each d3 block L/Mu times (TCDM to TCDM)
                         for (uint32_t d3 = 0; d3 < M3_length_bias_cmp_branch / M3_length_bias_row; d3++) {
                             uint32_t blk = d3 * M3_bias_rows_per_d3 * M3_length_bias_row;
                             snrt_dma_start_2d((uint8_t*)ptr_b_re_pp[bbuf] + blk, ptr_b_re_cmp + d3 * M3_length_bias_row,
@@ -155,7 +140,7 @@ int main(void) {
                         }
                     }
 
-                    // Spill output tile (i-2), produced in the previous iter.
+                    // Spill output tile i-2
                     if (i >= 2) {
                         uint32_t st = i - 2;
                         int sbuf    = st & 1;
@@ -172,14 +157,13 @@ int main(void) {
                     int cbuf      = tile & 1;
                     int obuf      = tile & 1;
 
-                    // ---- Two concat OSGEMMs for this tile (each N_cat=2*N_t real tiles) ----
-                    //   out_A = x_re @ [W_re|W_im] = [rr | ri] ; out_B = x_im @ [W_re|W_im] = [ir | ii]
+                    // Two OSGEMMs: out_A = x_re @ [W_re | W_im], out_B = x_im @ [W_re | W_im]
                     set_osgemm_streamer_csr((uint32_t)ptr_x_re_b, M3_R0_ss, M3_R0_tb, M3_R0_ts,
                                             (uint32_t)ptr_W_pp[cbuf], M3_R1_ss, M3_R1_tb, M3_R1_ts, (uint32_t)ptr_outA,
                                             M3_W0_ss, M3_W0_tb, M3_W0_ts);
                     set_simbacore_csr(M3_OSGEMM, seqLen, M3_dPerB, M3_dInner_cat, 1, 1);
 
-                    // A: out_A = x_re @ [W_re|W_im] ; rebind for B: out_B = x_im @ [W_re|W_im]
+                    // Start A, then preload B
                     _set_simbacore_start();
                     _set_streamer_start();
                     write_csr(STREAMER_START_CSR, 0);
@@ -190,7 +174,7 @@ int main(void) {
                     while (read_csr(STREAMER_BUSY_CSR));
                     simbacore_cycles += read_simbacore_perf_counter();
 
-                    // B ; preload the full side-0 pass1' program (R7=rr, R13=ii, W3=bf16_a)
+                    // Start B, then preload the first SIMD pass of the real side
                     _set_simbacore_start();
                     _set_streamer_start();
                     write_csr(STREAMER_START_CSR, 0);
@@ -203,8 +187,6 @@ int main(void) {
                     while (read_csr(STREAMER_BUSY_CSR));
                     simbacore_cycles += read_simbacore_perf_counter();
 
-                    // Sub-tiles inside the concat outputs (ConvFormat is d3-outer):
-                    //   out_A = [rr | ri] , out_B = [ir | ii] , each half = one real sub-tile.
                     uint8_t* ptr_rr = ptr_outA;
                     uint8_t* ptr_ri = ptr_outA + M3_length_d_tile;
                     uint8_t* ptr_ir = ptr_outB;
@@ -215,7 +197,7 @@ int main(void) {
                         uint8_t* pos     = (side == 0) ? ptr_rr : ptr_ri;
                         uint8_t* neg     = (side == 0) ? ptr_ii : ptr_ir;
                         uint16_t* bias_b = ((side == 0) ? ptr_b_re_pp[bbuf] : ptr_b_im_pp[bbuf]);
-                        // tile slice of the mini bias (d3-major, contiguous)
+                        // bias of this tile
                         bias_b             = (uint16_t*)((uint8_t*)bias_b + tile * M3_length_bias_mini_tile);
                         uint8_t* out_t     = (side == 0) ? ptr_out_re_pp[obuf] : ptr_out_im_pp[obuf];
                         uint32_t binop_fp8 = (side == 0) ? M3_SIMD_SUB_FP8_REQUANT : M3_SIMD_ADD_FP8_REQUANT;
@@ -258,7 +240,7 @@ int main(void) {
                 snrt_cluster_hw_barrier();
             }
 
-            // Spill the last tile's output (not covered by the in-loop spill).
+            // Spill the last tile
             if (snrt_is_dm_core()) {
                 uint32_t st = nb_tiles - 1;
                 int sbuf    = st & 1;

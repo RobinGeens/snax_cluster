@@ -3,18 +3,7 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// Tiled, double-buffered parallel OSGEMM + ISGEMM.
-// Both cores share a single simbacore kernel call per tile. Tiles along dInner:
-//   OSGEMM: dInner is the output N dimension (each tile = different columns)
-//   ISGEMM: dInner is the reduction K dimension (each tile accumulates into CD)
-// The live streamer ports read/write through the AGU XOR bank swizzle; buffers sit at
-// distinct swizzle phases and the data.h DMA images are pre-swizzled, goldens stay
-// logical. See docs/dataflow/22_agu_xor_swizzle.md.
-//
-// Pipeline (3 stages):
-//   stage 1 : DMA transfer_in  (B_os tile, A_is tile, B_is tile)
-//   stage 2 : compute          (oscore + iscore in parallel)
-//   stage 3 : DMA transfer_out (D_os tile -> L3)
+// Tiled, double-buffered parallel OSGEMM + ISGEMM. See docs/dataflow/02_iscore_kernels.md.
 
 #include "data.h"
 #include "snax-simbacore-lib.h"
@@ -51,8 +40,7 @@ int test_iosgemm_tiled() {
     }
     snrt_cluster_hw_barrier();
 
-    // Layout comes from datagen (distinct swizzle phase per stream); the base must be
-    // aligned to the swizzle key period so the datagen phases hold.
+    // The buffer offsets come from datagen and count from a base aligned to the swizzle period
     uintptr_t tcdm_base = ((uintptr_t)snrt_l1_next() + SWZ_WIN - 1) & ~(uintptr_t)(SWZ_WIN - 1);
 
     uint8_t* ptr_a_os    = (uint8_t*)(tcdm_base + SWZ_off_a_os);
@@ -95,8 +83,7 @@ int test_iosgemm_tiled() {
         );
         set_simbacore_csr(IS_OSGEMM_NO_REQUANT, seqLen, dModel, dInner_tile, 1, dModel);
 
-        // XOR bank swizzle on the live ports (data.h images are pre-swizzled). The psum
-        // pair R13/W3 stays identity-mapped.
+        // Bank swizzle on every port but the psum pair R13/W3
         write_csr(ADDR_REMAP_INDEX_READER_0, 1);
         write_csr(ADDR_REMAP_INDEX_READER_1, 1);
         write_csr(ADDR_REMAP_INDEX_READER_11, 1);
@@ -117,10 +104,7 @@ int test_iosgemm_tiled() {
         start_cycles = snrt_mcycle();
     }
 
-    // Pipelined loop: nb_tiles + NB_STAGES - 1 iterations.
-    //   i in [0, nb_tiles)       -> transfer_in tile i        (DM core)
-    //   i in [1, nb_tiles + 1)   -> compute     tile i-1      (core 0)
-    //   i in [2, nb_tiles + 2)   -> transfer_out tile i-2     (DM core)
+    // Iteration i: load tile i (DM core), compute tile i-1 (core 0), spill tile i-2 (DM core)
     for (uint32_t i = 0; i < nb_tiles + NB_STAGES - 1; i++) {
         int buf = i % 2;
 
@@ -159,7 +143,7 @@ int test_iosgemm_tiled() {
             }
         }
 
-        // Stage 3: spill D_os tile i-2 to L3 (write-only, not consumed on-chip)
+        // Stage 3: spill D_os tile i-2 to L3
         if (i >= 2) {
             uint32_t tile = i - 2;
             int sbuf      = tile % 2;

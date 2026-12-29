@@ -3,13 +3,7 @@
 # Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
-# Standalone L1 TCDM memory model for the `SUC-tiled` app.
-#
-# Synchronous SU-core-only Phase 2 tiled along dInner. dt+BC is loaded once and stays
-# full-resident; every other buffer (dt weights/bias, A, D, x, z, y) is a dInner tile,
-# double-buffered ping-pong. Sizes mirror main-tiled's P2 tiled constants. Layout:
-#   [ dt_BC (full) | dt_w1(2) | dt_w2(2) | dt_bias(2) | A(2) | D(2) | x(2) | z(2) | y(2) ]
-# The full y output is spilled to L3 per tile (not counted in TCDM). See src/main.c.
+# Standalone L1 TCDM memory model for the `SUC-tiled` app. See docs/dataflow/04_mamba_main.md.
 
 import os
 import sys
@@ -37,11 +31,11 @@ def build_report(params: dict) -> MemoryReport:
         "seqLen": L, "dModel": dModel, "dInner": dInner, "nb_tiles": nb,
     })
 
-    # Full dt+BC (not tiled), incl. BC bank-conflict padding (§5.5)
+    # Full dt+BC
     len_dt_BC = bc_pad_dt_bc_bytes(params, L, xProjDim)
     report.add_section("Full resident", [("dt_BC (dt + BC, full)", len_dt_BC)])
 
-    # Per-dInner-tile ping-pong (x2 each)
+    # Ping-pong tiles
     len_dt_w1 = dInner * (dtRank // dtRankUnroll) * dConv * FP8 // 8
     len_dt_w2 = dInner * (dtRank // dtRankUnroll) * (dtRankUnroll - dConv) * FP8 // 8
     len_dt_bias = dInner * FP8 // 8

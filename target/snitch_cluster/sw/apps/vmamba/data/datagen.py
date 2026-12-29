@@ -5,8 +5,7 @@
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
 #
-# VMamba SS2D datagen. Inherits the main program's Phase 1 + Phase 2 streamer
-# configs verbatim; overrides test data loading to use per-direction VMamba data.
+# VMamba SS2D on the streamer programs of main. See docs/dataflow/07_vmamba.md.
 
 import pathlib
 import sys
@@ -38,11 +37,8 @@ class DataGenerator(MainDataGenerator):
 
     def run(self):
         self.save_params()
-        # Emit Phase 1 streamers + scalars (no test data — those are per-direction)
         self._build_Phase1_streamers_only()
-        # Emit Phase 2 streamers + scalars (no test data)
         self._build_Phase2_streamers_only()
-        # Emit per-direction VMamba test data
         self._build_vmamba_test_data()
         self._run_memory_model()
 
@@ -57,7 +53,7 @@ class DataGenerator(MainDataGenerator):
         self.lines_params.append(comment)
 
     def _build_Phase1_streamers_only(self):
-        """Same as main's build_Phase1_data but emits only streamers + scalars, no test_data."""
+        """Streamers, scalars and shared weights of Phase 1."""
         mode_id = 1
         assert f"M{mode_id}_PHASE1" in self.kwargs, "verify mode_id"
         assert self.switchcore_width == BANKWIDTH
@@ -101,17 +97,16 @@ class DataGenerator(MainDataGenerator):
         scalars = {**lengths, **deltas}
         self.phase1_scalars = scalars.copy()
 
-        # Emit streamers + scalars only, no test_data reading
         self.build_mode(mode_id, streamers, scalars=scalars, test_data={}, tests={})
 
-        # Read shared Phase 1 weights from Scala generator (all under M2_ prefix)
+        # Weights shared by the directions
         mid = DATA_MODE_ID
         for name in ("oscore_weight", "conv_weight", "conv_bias"):
             self.read_and_format_vector(mid, "uint8_t", name)
         self.read_and_format_vector(mid, "uint16_t", "iscore_bias")
 
     def _build_Phase2_streamers_only(self):
-        """Same as main's build_Phase2_data but emits only streamers + scalars."""
+        """Streamers, scalars and shared weights of Phase 2."""
         mode_id = 2
         assert f"M{mode_id}_PHASE2" in self.kwargs, "verify mode_id"
         assert self.switchcore_width == BANKWIDTH
@@ -228,10 +223,9 @@ class DataGenerator(MainDataGenerator):
         }
         self.phase2_scalars = scalars.copy()
 
-        # Emit streamers + scalars, no test_data
         self.build_mode(mode_id, streamers, scalars=scalars, test_data={}, tests={})
 
-        # Read shared Phase 2 data from Scala generator (M2_ prefix)
+        # Weights shared by the directions
         mid = DATA_MODE_ID
         for name in ("oscore_weight_P2", "dt_weight_1", "dt_weight_2", "dt_bias",
                       "suc_A", "suc_D", "iscore_weight_P2"):
@@ -239,15 +233,14 @@ class DataGenerator(MainDataGenerator):
         self.read_and_format_vector(mid, "uint16_t", "iscore_bias_P2")
 
     def _build_vmamba_test_data(self):
-        """Read VMamba-specific data. Only per-direction INPUTS are K-stacked;
-        per-direction verification goldens are dropped to keep the binary small."""
+        """Inputs of the four directions, and the streamers and data of the merge and the RMSNorm."""
         mid = DATA_MODE_ID
 
-        # Per-direction inputs (pre-flattened in Scala generator)
+        # Inputs, the four directions concatenated
         for name in ("oscore_in_K", "iscore_weight_K", "y_invperm_K"):
             self.read_and_format_vector(mid, "uint8_t", name)
 
-        # Final output goldens
+        # Reference of the merge
         for name in ("y_merged_flat",):
             self.read_and_format_vector(mid, "uint8_t", name)
         self.format_test_samples(mid, "y_merged_flat", self.seqLen * self.dInner, 25)
@@ -257,7 +250,7 @@ class DataGenerator(MainDataGenerator):
         self.format("uint32_t", "dir_size_iscore_weight", self.dInner * self.xProjDim * FP8 // 8)
         self.format("uint32_t", "dir_size_y_invperm", dir_LD)
 
-        # SIMD ADD streamer config for cross-merge (FP8 element-wise add)
+        # ---- Cross-merge ----
         simd_fp8_lanes = self.kwargs["simdLanes_fp8"]
         n_simd_cycles = self.seqLen * self.dInner // simd_fp8_lanes
         simd_streamers = {
@@ -272,7 +265,7 @@ class DataGenerator(MainDataGenerator):
         assert f"M{simd_mode_id}_SIMD_ADD_FP8" in self.kwargs, f"verify mode_id {simd_mode_id}"
         self.build_mode(simd_mode_id, simd_streamers, scalars={}, test_data={}, tests={})
 
-        # ---- RMSNorm SIMD streamer configs (adapted from rmsnorm datagen) ----
+        # ---- RMSNorm ----
         L = self.seqLen
         D = self.dInner
         simdLanes_bf16 = self.kwargs["simdLanes_bf16"]
@@ -281,7 +274,7 @@ class DataGenerator(MainDataGenerator):
         bounds_LD = ([L * D // simdLanes_bf16], [simdLanes_bf16 * BF16 // 8])
         bounds_L = ([L // simdLanes_bf16], [simdLanes_bf16 * BF16 // 8])
 
-        # Widen FP8→BF16 (from einfft)
+        # Widen FP8→BF16
         n_fp8_cycles = L * D // simd_fp8_lanes
         n_bf16_cycles = L * D // simdLanes_bf16
         rmsnorm_streamers = {
@@ -312,7 +305,7 @@ class DataGenerator(MainDataGenerator):
                           [BANK_BYTES]),
         }
 
-        # RMSNorm buffers AFTER Phase 1 + Phase 2 region
+        # The RMSNorm buffers lie behind those of Phase 1 and 2
         p1_end = self.phase1_scalars["addr_iscore_out"] + self.phase1_scalars["length_iscore_out"]
         p2_end = p1_end + max(v for k, v in self.phase2_scalars.items()
                               if k.startswith("addr_")) + max(
@@ -321,18 +314,18 @@ class DataGenerator(MainDataGenerator):
 
         rms_specs = [
             ("rms_x_bf16", L * D * BF16 // 8),     # widened x in BF16
-            ("rms_const", simdLanes_bf16 * BF16 // 8),  # d_inverse / ones constant
+            ("rms_const", simdLanes_bf16 * BF16 // 8),  # 1/D
             ("rms_weight", simdLanes_bf16 * D * BF16 // 8),  # weight duplicated
             ("rms_vec", L * BF16 // 8),             # RMS vector
         ]
         rms_lengths, rms_deltas = self._collect_lengths_and_deltas(rms_specs, base_offset=rms_base)
         rms_scalars = {**rms_lengths, **rms_deltas}
 
-        # Use mode 12 for RMSNorm base streamers (SIMD_INPROD_BF16)
+        # All RMSNorm streamers are emitted under mode 12
         rms_mode_id = 12
         self.build_mode(rms_mode_id, rmsnorm_streamers, scalars=rms_scalars, test_data={}, tests={})
 
-        # Read RMSNorm data
+        # RMSNorm weight and reference
         self.read_and_format_vector(mid, "uint16_t", "norm_weight")
         self.read_and_format_vector(mid, "uint8_t", "y_norm_flat")
         self.format_test_samples(mid, "y_norm_flat", L * D, 25)

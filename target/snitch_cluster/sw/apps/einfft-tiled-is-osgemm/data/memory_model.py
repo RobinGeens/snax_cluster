@@ -3,16 +3,8 @@
 # Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
-# Standalone L1 TCDM memory model for the `einfft-tiled-is-osgemm` app.
-#
-# Dual-core (OS + IS in parallel) 2-layer complex EinFFT MLP, 4 branches.
-# No N-tiling (the IS_OSGEMM shared CSRs make OS-N-tile == IS-K-tile, so both
-# matmuls run full (L, dPerB) @ (dPerB, dPerB)). Per (layer, branch):
-#   REAL side -> OS-core (rr, ii) FP8 ConvFormat, fused like einfft.
-#   IMAG side -> IS-core (ri, ir) raw BF16 flattenCD, accumulated into one psum P.
-#   Shared SIMD fuse over the full L*dPerB per side.
-# Only ONE branch is resident at a time -> peak = per-branch footprint.
-# Mirrors the per_branch_resident sum in datagen.py.
+# Standalone L1 TCDM memory model for the `einfft-tiled-is-osgemm` app: the buffers of one (layer, branch).
+# See docs/dataflow/06_einfft_mlp.md.
 
 import os
 import sys

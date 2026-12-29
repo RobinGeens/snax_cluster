@@ -3,8 +3,7 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// main-tiled + async L-tiling of the os-core input
-// iscore_out_P1/P2 stay full in TCDM
+// main-tiled with the OS-core input in an async ring. See docs/dataflow/09_async_tiling.md.
 
 #include "helper.c"
 #include "snax-simbacore-lib.h"
@@ -33,9 +32,8 @@
                      M2_W0_ss, M2_W0_tb, M2_W0_ts, M2_W0_en, (uint32_t)0, 0, 0, 0, M2_W1_en, (uint32_t)(p_y),          \
                      M2_W2_ss, M2_W2_tb, M2_W2_ts, M2_W2_en, (uint32_t)(p_io), M2_W3_ss, M2_W3_tb, M2_W3_ts, M2_W3_en)
 
-// Async oscore_in ring refill from L3, paced by R10 (osCore output-tile gauge).
-// The SUC delayed readers are released from inside this loop the instant their own gauge crosses the threshold.
-// A per-reader fallback handles the case where the threshold sits at/after the loop end.
+// Refill the oscore_in ring from L3, paced by the R10 gauge. The loop also releases R10 and R11 once their own
+// gauge crosses the threshold.
 static inline void oscore_in_refill_loop(uint8_t* slot_base, const uint8_t* l3_oscore_in,  //
                                          uint32_t r10_release_en, uint32_t r10_start_cnt,  //
                                          uint32_t r11_release_en, uint32_t r11_start_cnt) {
@@ -50,8 +48,7 @@ static inline void oscore_in_refill_loop(uint8_t* slot_base, const uint8_t* l3_o
         if (snrt_global_core_idx() == 0) {
             while (read_csr(R10_DELAY_GAUGE) < (r + 1) * gauge_step);
 
-            // Release each delayed SUC reader
-            // R10 has already been polled above, so reuse the loop index as its gauge value.
+            // Release the delayed readers. The loop index stands in for the R10 gauge polled above.
             if (r10_release_en && !r10_released && (r + 1) * gauge_step >= r10_start_cnt) {
                 write_csr(DELAYED_START_READER_10, 1);
                 r10_released = 1;
@@ -75,7 +72,7 @@ static inline void oscore_in_refill_loop(uint8_t* slot_base, const uint8_t* l3_o
     if (snrt_is_dm_core()) snrt_dma_wait_all();
     snrt_cluster_hw_barrier();
 
-    // Fallback: a threshold sits at/after the loop end -> release here.
+    // Fallback for a threshold behind the end of the loop
     if (snrt_global_core_idx() == 0) {
         if (r10_release_en && !r10_released) {
             printf("Fallback: delayed R10 threshold sits after refill loop end.\n");
@@ -93,7 +90,7 @@ static inline void oscore_in_refill_loop(uint8_t* slot_base, const uint8_t* l3_o
 int test_phase1_and_2() {
     int err = 0;
 
-    // ---- L3 staging buffers. Reserve 16 KiB at the L3 base to skip putc_buffer.
+    // ---- L3 buffers, behind the reserved putc_buffer region
     static uint8_t* ptr_conv_out_l3 = NULL;
     static uint8_t* ptr_z_l3        = NULL;
     static uint8_t* ptr_y_l3        = NULL;
@@ -105,18 +102,16 @@ int test_phase1_and_2() {
     }
     snrt_cluster_hw_barrier();
 
-    // ---- TCDM buffers. Base aligned to the swizzle key period so datagen's bc_swizzle
-    // phase anchor holds.
+    // ---- TCDM buffers. The datagen swizzles iscore_out for a 2 KiB-aligned base.
     void* tcdm_base_ptr = (void*)(((uintptr_t)snrt_l1_next() + 2047u) & ~(uintptr_t)2047u);
 
-    // B1: oscore_in is nb_slots ADJACENT ring slots of L_tile*dModel each (the R0 stride-0
-    // wrap walks the slots contiguously, so they must abut with no gap). Slot s = base + s*len.
+    // oscore_in ring of nb_slots adjacent slots
     uint8_t* ptr_oscore_in_base   = (uint8_t*)tcdm_base_ptr;
     uint32_t oscore_in_tcdm_bytes = nb_slots * M1_length_oscore_in_l_tile;
 
 #define _ALIGN64(p) ((uint8_t*)(((uintptr_t)(p) + 63u) & ~(uintptr_t)63u))
 
-    // 256 B-aligned: the swizzle permutes within 256 B rows (datagen anchors on this)
+    // 256 B-aligned for the swizzle
     uint8_t* ptr_iscore_out_P1 =
         (uint8_t*)(((uintptr_t)(ptr_oscore_in_base + oscore_in_tcdm_bytes) + 255u) & ~(uintptr_t)255u);
     uint8_t* ptr_dt_in          = ptr_iscore_out_P1;
@@ -190,8 +185,7 @@ int test_phase1_and_2() {
     };
 #undef _ALIGN64
 
-    // K-steps per DMA tile (P1, P2 share). N_visits = K_i * nb_l_tiles and gauge_step are
-    // recomputed inside oscore_in_refill_loop from the same globals.
+    // K-steps per tile
     const uint32_t K_i = M1_dInner_tile / dInnerUnroll;
 
     uint32_t start_cycles            = 0;
@@ -219,11 +213,11 @@ int test_phase1_and_2() {
     }
 
     if (snrt_is_dm_core()) {
-        // Preload the first nb_slots L-tiles into the nb_slots ring slots
+        // Fill the ring with the first nb_slots L-tiles
         for (uint32_t s = 0; s < nb_slots; s++)
             snrt_dma_start_1d(ptr_oscore_in_base + s * M1_length_oscore_in_l_tile,
                               M1_oscore_in + s * M1_oscore_in_l_offset, M1_length_oscore_in_l_tile);
-        // Bias in (full) psum buffer
+        // Bias into the psum buffer
         snrt_dma_start_1d(ptr_iscore_out_P1, M1_iscore_bias, M1_length_iscore_out);
         snrt_dma_wait_all();
     }
@@ -238,11 +232,7 @@ int test_phase1_and_2() {
     for (uint32_t i = 0; i < nb_tiles + 2; i++) {
         int buf = i % 2;
 
-        // EARLIEST-REFILL TEST: weight prefetch moved AFTER compute (below) so the refill owns the
-        // DMA engine during compute and issues as early as physically possible (pace=5).
-
-        // Compute tile (i-1). BOTH cores enter so they can run the refill loop together
-        // (core 0 polls the gauge, DM core does the refill DMA).
+        // Compute tile i-1. Both cores run the refill loop.
         if (i >= 1 && i <= nb_tiles) {
             uint32_t tile      = i - 1;
             bool is_final_tile = (tile == nb_tiles - 1);
@@ -267,8 +257,7 @@ int test_phase1_and_2() {
                 }
             }
 
-            // Async oscore_in refill while the kernel computes. Must run immediately after simbacore start signal.
-            // P1 has no delayed SUC readers (M1_R10_en == M1_R11_en == 0), so no mid-loop release.
+            // Refill the ring, right after the start. P1 has no delayed readers.
             oscore_in_refill_loop(ptr_oscore_in_base, M1_oscore_in, M1_R10_en, 0, M1_R11_en, 0);
 
             if (snrt_global_core_idx() == 0) {
@@ -290,7 +279,7 @@ int test_phase1_and_2() {
                               M1_length_iscore_weight_tile);
         }
 
-        // Load conv_out to L3
+        // Spill conv_out
         if (i >= 2 && snrt_is_dm_core()) {
             uint32_t spill_tile = i - 2;
             int sbuf            = spill_tile % 2;
@@ -340,19 +329,18 @@ int test_phase1_and_2() {
             if (snrt_global_core_idx() == 0) {
                 if (is_final_tile) write_csr(MODE, M2_PHASE2);
 
-                // Non-blocking start: do not use delayed start for the SUC z-reader: it blocks oscore refill loop
+                // Non-blocking start, so that the refill loop polls at once
                 _set_streamer_start();
                 _set_simbacore_start();
                 write_csr(STREAMER_START_CSR, 0);
                 write_csr(SIMBACORE_START, 0);
             }
 
-            // Both SUC readers (R10 z, R11 y) are released inside the refill loop the moment their
-            // own gauge crosses M2_R1x_start_cnt.
+            // The loop also releases R10 (z) and R11 (y)
             oscore_in_refill_loop(ptr_oscore_in_base, M2_oscore_in, M2_R10_en, M2_R10_start_cnt, M2_R11_en,
                                   M2_R11_start_cnt);
 
-            // Clear both delayed-start CSRs to rearm for the next tile.
+            // Re-arm the delayed starts for the next tile
             if (snrt_global_core_idx() == 0) {
                 write_csr(DELAYED_START_READER_10, 0);
                 write_csr(DELAYED_START_READER_11, 0);

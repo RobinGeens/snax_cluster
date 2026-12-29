@@ -1,80 +1,59 @@
-# suc-carry — sequence-tiled SUC with on-chip state carry
+# 13. SUC carry: sequence-tiled SUC with state carry
 
-> **All pages:**
-> [README](README.md) ·
-> [4. Mamba main](04_mamba_main.md) ·
-> [9. Async tiling](09_async_tiling.md) ·
-> [12. SUC async](12_suc_async.md) ·
-> **13. SUC carry (this page)** ·
-> [14. RMSNorm tiled](14_rmsnorm_tiled.md)
+> [All dataflow pages](README.md)
 
-The stand-alone SUC kernel over a long `seqLen`, kept flat in TCDM footprint like
-[suc-async](12_suc_async.md) but without the async `BC` ring. The sequence is split into
-`nb_l_tiles` synchronous, plain L-tile invocations that hand the SSM hidden state to one another, so each
-`BC` L-tile is fetched from L3 **once** (re-read on-chip across the `broadcast` channel-group passes)
-instead of the `dInner/delaySU`-times L3 re-read the ring pays.
+`suc-carry` runs the stand-alone SUC over a long `seqLen` as `nb_l_tiles` plain launches of one L-tile
+each. The SSM hidden state is handed from one launch to the next, so every launch resumes where the
+previous one stopped.
 
-Two mechanisms make this cheaper than the ring:
+Like [suc-async](12_suc_async.md) its footprint does not grow with `seqLen`, here including `dt`. It
+also moves less data: a `BC` L-tile is loaded from L3 once and re-read in TCDM for all channel groups,
+while the async ring reloads it `dInner/delaySU` times.
 
-- **State carry** keeps the hidden state on-chip between invocations, so a tile can resume where the
-  previous one stopped.
-- **Double-buffering** overlaps each tile's `BC`/`x`/`z` gather and the previous tile's `y` spill with the
-  accelerator's compute, so the per-tile DMA does not sit on the critical path.
+## State carry through the IS-core streamer ports
 
-## State carry through the isCore streamer ports
+The SUC has an input and an output for the hidden state, one vector of `dState` values per channel. The
+IS-core is idle in the SUC-only modes, so its `in_c` (R13) and `out_d` (W3) ports move the state from
+and to a buffer in TCDM. Two bits of the mode word control this:
 
-The SUC exposes `in_state`/`out_state` (one `dState`-wide hidden-state vector per channel). In the
-SUC-only modes the isCore is idle, so its `in_c` (R13) and `out_d` (W3) streamer ports are free and are
-**re-used to move the state** to and from a TCDM `state_buf`:
+- `sw_sucStateLoad` (bit 1): the state comes from R13. Without it, the state starts at zero.
+- `sw_sucStateSave` (bit 0): the final state goes to W3. Without it, the final state is dropped.
 
-- `sw_sucStateLoad` routes `in_state` from R13 (else the state resets to zero on `in_state`).
-- `sw_sucStateSave` routes `out_state` to W3 (else the final state is dropped).
+| Mode | Load | Save | L-tile |
+| --- | :---: | :---: | --- |
+| `M34_SUC_ONLY_STATE_SAVE` | | x | first |
+| `M35_SUC_ONLY_STATE_CARRY` | x | x | in between |
+| `M36_SUC_ONLY_STATE_LOAD` | x | | last |
 
-Both bits are two MSBs of the mode word, so existing encodings are unchanged; with both `0` the datapath
-is identical to plain `M27_SUC_ONLY`. Three modes set them (`SimbaCoreMode.scala`):
-`SUC_ONLY_STATE_SAVE` (`M34`, first tile — reset, save), `SUC_ONLY_STATE_CARRY` (`M35`, middle — load,
-save), `SUC_ONLY_STATE_LOAD` (`M36`, last — load, drop). A state vector is `dState·accType` bits and
-streams over the `serialWidthD`-wide port in `dState·accType / serialWidthD` beats; `state_buf` holds the
-full `dInner` state in channel order, and R13 leads W3 by one channel group so each slot is read before it
-is overwritten (in-place carry, no extra buffer).
+A state vector is `dState·accType` bits and takes `dState·accType / serialWidthD` beats. The state
+buffer holds the vectors of all channels in channel order. R13 leads W3 by one channel group, so a
+vector is read before it is overwritten and one buffer is enough. A port that is not needed (R13 on
+the first tile, W3 on the last) is switched off with a zero temporal bound.
 
 ## Dataflow
 
-`nb_tiles == 1`: every invocation runs the full `dInner` over one L-tile (`L_tile = seqLen/nb_l_tiles`).
+A launch runs the full `dInner` over one L-tile.
 
-- **`BC` — resident per L-tile.** One L-tile of `BC` is gathered to TCDM and re-read `broadcast =
-  dInner/delaySU` times from there (stride-0 outer loop). L3 traffic for `BC` is `1×`.
-- **`x`/`z`/`y` — per-tile, ConvFormat-resident.** The slot holds one L-tile in ConvFormat
-  (`[col-block][window][subtile]`, see [04](04_mamba_main.md) / [03](03_conv_format.md)), so each col-block
-  is contiguous in both L3 and TCDM: gather/spill is **one 2D DMA of `dInner/dInnerUnroll` col-block bursts**
-  per tensor, not one per broadcast index. The streamer does the ConvFormat → SUCFormat transpose in its
-  address generator (col-block-major, subtile-within-col-block, then windows), so the DM core stays off the
-  critical path even at small `L_tile` (where the per-broadcast-index gather would otherwise issue
-  `broadcast` tiny strided transfers and become issue-bound).
-- **`dt` — full-resident, unpacked.** `dt` is small and L-independent enough to stay resident; only its
-  L-tile base offset advances per invocation.
-- **`A`/`D`/weights** are resident (L-independent).
+- **`BC`** is re-read `dInner/delaySU` times by a stride-0 outer loop of R7.
+- **`x`, `z`, `y`** are ConvFormat tiles, `[col-block][window][subtile]`. A col-block is contiguous in
+  L3 and in TCDM, so a tile moves with one 2-D DMA of `dInner/dInnerUnroll` bursts. The streamers read
+  and write it in SUCFormat order (col-block, subtile within it, window). A DMA gather in SUCFormat
+  order would take `dInner/delaySU` small strided transfers per tile instead.
+- **`dt`** and `BC` are interleaved per window in L3 and are gathered into separate slots.
 
-The default `M2_*` streamer bounds are the full-`dInner` P2 config; this app emits per-tile temporal
-bounds (`M2_*_tb_sync` / `_ts_sync`) that read one resident L-tile, plus the R13/W3 state bounds.
+`dt`, `BC`, `x`, `z` and `y` have two slots each. While a tile computes, the DM core gathers the next
+tile and spills the `y` of the previous one, as in the
+[three-stage pipeline](08_performance_optimization.md#41-three-stage-pipelined-loop).
 
-## Double-buffering
-
-`BC`/`x`/`z`/`y` use two TCDM slots. Per L-tile the accelerator computes on the current slot while the DM
-core gathers the next tile and spills the previous tile's `y` into the other slot; a barrier closes each
-tile. Compute (state carry serialises the tiles) is the long pole; because the per-tile gather/spill is a
-handful of contiguous DMAs it stays a small fraction of it, so the tiles run back-to-back at the compute
-rate and the DMA is hidden — including the large-`dInner` sizes where footprint forces a small `L_tile`
-(many L-tiles).
+The per-tile streamer bounds are the `M2_*_tb_sync`/`_ts_sync` arrays and the state bounds the
+`M2_*_state_*` arrays of `data.h`.
 
 ## TCDM layout
 
-One 64B-aligned chain; the peak is the sum of the resident operands plus the two rings:
+One 64 B-aligned chain, with the `BC` slots on 2 KiB boundaries for the
+[bank swizzle](22_agu_xor_swizzle.md):
 
 ```
-dt → dt_w1 → dt_w2 → dt_bias → A → D → state_buf
-   → BC[0] → x[0] → z[0] → y[0] → BC[1] → x[1] → z[1] → y[1]
+dt_w1 → dt_w2 → dt_bias → A → D → state
+   → dt[0] → BC[0] → x[0] → z[0] → y[0] → dt[1] → BC[1] → x[1] → z[1] → y[1]
 ```
-
-Footprint is flat in `seqLen` (set by `L_tile`, not `seqLen`), so it scales to long sequences the same way
-[suc-async](12_suc_async.md) does, while moving `dInner/delaySU`× less `BC` from L3.

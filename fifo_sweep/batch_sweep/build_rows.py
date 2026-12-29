@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Build rows.json (eval rows: jid, elf, vsim baselines, swept flag) and weights.json
-(per-row mult / n_layer / model_mix, all user-editable) from the current batch config
-+ report.json. Multipliers transcribed from batch_run_config.hjson's // xN comments."""
+"""Build rows.json (one row per batch job: jid, vsim baselines, swept flag) and weights.json (mult, n_layer and
+model_mix per row, all user-editable) from batch_run_config.hjson and report.json."""
 import json, os, sys
 sys.path.insert(0, "/esat/micas-lapserv11/users/rgeens/snax_cluster/scripts")
 import hjson
@@ -12,10 +11,9 @@ CLUSTER = os.path.join(ROOT, "target", "snitch_cluster")
 ELF_CACHE = os.path.join(ROOT, "batch_run_out", ".elf_cache")
 SCRATCH = os.path.dirname(os.path.abspath(__file__))
 
-# (app, name, model) -> (multiplier, n_layer), transcribed from the data excel (true weights).
-# multiplier = stage_L / run_L; the CS deployment is assembled from L-scaled kernel runs, so
-# Simba-S rows, fused-alternative apps (main-tiled*, p2-carry), einfft-A-CS, fft A/B and
-# isgemm/dgcf "fft D" rows carry no weight. fft C folds three stages: 96*6 + 48*12 + 24*36.
+# (app, name, model) -> (mult, n_layer), from the data excel. mult = stage seqLen / run seqLen. Rows without an entry
+# get no weight: Simba-S, alternative implementations, einfft A CS, fft A/B and the "fft D" of isgemm and dgcf.
+# fft C folds three stages: 96*6 + 48*12 + 24*36.
 MULT_NL = {
     ("P1-tiled-D", "P1 A", "Simba-L IN"): (83.6, 3),
     ("suc-carry", "SUC A", "Simba-L CS"): (2.0, 3),
@@ -104,7 +102,7 @@ print(f"{len(rows)} rows ({sum(r['swept'] for r in rows)} swept, "
 print("missing vsim:", missing_vsim)
 print("missing elf:", missing_elf)
 
-# weighted totals per app (default scenario) for the report
+# weighted totals per app for the report
 tot = 0.0
 per_app = {}
 for r in rows:

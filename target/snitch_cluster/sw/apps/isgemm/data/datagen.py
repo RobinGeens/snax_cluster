@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-# Copyright 2025 dInnerUnroll Leuven.
+# Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
@@ -52,8 +52,7 @@ class DataGenerator(DataGeneratorBase):
         assert downsized_dModel == dModel / b_downsize_factor, f"{dModel / b_downsize_factor} must be an integer"
         assert downsized_dModel * b_in_width == dModel * b_array_width
 
-        # First inject zeros, then (K-1) times the full output matrix
-        # The initial values (C) can be at the same addresses as the output matrix
+        # Every K-step walks the whole output matrix. C sits at the same addresses.
         psum_bounds_and_strides = (
             [
                 (seqLen // seqLenUnroll) * dModel,  # one output matrix

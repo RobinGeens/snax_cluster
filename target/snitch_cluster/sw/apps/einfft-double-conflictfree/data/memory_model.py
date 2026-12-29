@@ -54,8 +54,7 @@ def build_report(params: dict) -> MemoryReport:
     groups_per_d3 = Nu // cu
     len_bias_mini_branch = (dPerB // Nu) * l2_count * groups_per_d3 * 16 * BF16 // 8
 
-    # OS half (banks 0-15): x_re/x_im (flatA), W_re/W_im, rr/ii scratch -- all skip-128.
-    # DMA'd inputs are double-buffered (x2); rr/ii scratch is single-buffered.
+    # OS half (low halves): inputs double-buffered, rr/ii single
     os_half = [
         ("x_re (flatA, skip-128, x2)", 2 * SKIP * len_x_branch),
         ("x_im (flatA, skip-128, x2)", 2 * SKIP * len_x_branch),
@@ -66,7 +65,7 @@ def build_report(params: dict) -> MemoryReport:
     ]
     report.add_section("OS half, banks 0-15 (skip-128)", os_half)
 
-    # IS half (banks 16-31): x_re_conv/x_im_conv (Conv), W_re_is/W_im_is, psum P -- all skip-128.
+    # IS half (high halves)
     is_half = [
         ("x_re_conv (Conv, skip-128, x2)", 2 * SKIP * len_x_branch),
         ("x_im_conv (Conv, skip-128, x2)", 2 * SKIP * len_x_branch),
@@ -76,7 +75,7 @@ def build_report(params: dict) -> MemoryReport:
     ]
     report.add_section("IS half, banks 16-31 (skip-128)", is_half)
 
-    # SIMD-only buffers stay contiguous; bf16 staging single-buffered, bias/outputs double-buffered.
+    # Contiguous SIMD buffers
     simd = [
         ("bf16_a (SIMD staging)", len_bf16),
         ("b_re mini (real bias, BF16, x2)", 2 * len_bias_mini_branch),
@@ -85,8 +84,7 @@ def build_report(params: dict) -> MemoryReport:
     ]
     report.add_section("SIMD staging / bias / outputs (contiguous)", simd)
 
-    # The OS and IS heaps overlap (same base, IS at +128), so the partitioned resident set is
-    # 2*max(OS, IS), not their sum. The SIMD region is contiguous and stacks on top.
+    # The heaps overlap, so the larger one counts. The SIMD buffers come on top.
     os_span = (
         align64(SKIP * len_x_branch) * 4  # x_re/x_im x2
         + align64(w_skip * len_w_branch) * 4  # W_re/W_im x2

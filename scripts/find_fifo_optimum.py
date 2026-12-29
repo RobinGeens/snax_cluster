@@ -1,5 +1,5 @@
 """
-Find the minimum of f(x) + lambda * norm1(x), where x is the FIFO depth config and f(x) is the latency of the simulation.
+Find the minimum of f(x) + lambda * norm1(x), where x is the FIFO depth config and f(x) is the simulated latency.
 """
 
 from typing import Literal
@@ -41,12 +41,9 @@ def flat_to_structured(flat_input: list[int]) -> tuple[list[int], list[int]]:
 
 
 def objective(trial):
-    """
-    Optuna allows us to write standard Python code to define
-    our own complex objective.
-    """
+    """Latency plus the weighted L1 norm of the depths."""
 
-    # A. Ask the optimizer to suggest 18 integers and define the search space
+    # One integer per streamer port
     total_vars = sum(STRUCTURE)
     flat_input = []
 
@@ -67,15 +64,13 @@ def objective(trial):
         val = trial.suggest_int(f"x_{i}", low, high)
         flat_input.append(val)
 
-    # C. Calculate the "Grey Box" Penalty (L1 Norm). We do this here because it's instant and free.
+    # L1 norm penalty
     l1_norm = sum(abs(i) for i in flat_input)
 
-    # D. Evaluate the expensive function
+    # Simulated latency
     x = flat_to_structured(flat_input)
     function_val = f(x)
 
-    # E. Return the combined Scalarized Objective
-    # Minimize: f(x) + lambda * norm
     return function_val + (LAMBDA * l1_norm)
 
 

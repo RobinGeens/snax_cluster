@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-# Copyright 2025 dInnerUnroll Leuven.
+# Copyright 2025 KU Leuven.
 # Not released under license. All rights reserved.
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>

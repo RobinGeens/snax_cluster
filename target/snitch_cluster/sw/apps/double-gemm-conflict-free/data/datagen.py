@@ -4,6 +4,8 @@
 # Not released under license. All rights reserved.
 #
 # Author: Robin Geens <robin.geens@kuleuven.be>
+#
+# Parallel OSGEMM + ISGEMM in the skip-128 layout. See docs/dataflow/20_double_gemm_conflict_free.md.
 
 import pathlib
 import sys
@@ -20,24 +22,13 @@ sys.path.append(str(pathlib.Path(__file__).resolve().parent))
 from datagen_base import DataGeneratorBase, FP8, BF16  # type: ignore[import]
 from datagen_cli import main as datagen_cli_main  # type: ignore[import]
 
-# Superbank-pair size in bytes. TCDM is word-interleaved (bank = addr[7:3], 32 banks,
-# 4 superbanks of 8). The low 128 B of every 256 B block map to banks 0-15 (superbanks
-# 0-1), the high 128 B to banks 16-31 (superbanks 2-3).
-# See docs/dataflow/20_double_gemm_conflict_free.md.
+# Half of a 256 B block. The low halves lie in banks 0-15, the high halves in banks 16-31.
 SKIP_BLOCK = 128
 
 
 def skip128(bounds, strides):
-    """Rewrite a streamer (temporal bounds + byte strides, dim0 = contiguous beat sweep)
-    into the bank-partitioned skip-128 access pattern.
-
-    The buffer is laid out so each 128 B logical block sits on a 256 B centre (the other
-    half of every block belongs to the other GEMM). dim0 is split so it sweeps exactly one
-    128 B block (= 16 banks of this GEMM's half); the block stride and every original outer
-    stride are doubled (each must already be a multiple of 128). The result keeps every
-    access of this streamer inside its 16-bank half, so it can never collide with the other
-    core's streamers.
-    """
+    """Rewrite a streamer (temporal bounds and byte strides, dim 0 = contiguous beat sweep) for the skip-128 layout:
+    dim 0 is split into 128 B blocks, the block stride and every outer stride are doubled."""
     s0 = strides[0]
     assert SKIP_BLOCK % s0 == 0, f"beat stride {s0} must divide {SKIP_BLOCK}"
     inner = SKIP_BLOCK // s0  # beats per 128 B block
@@ -54,8 +45,7 @@ def skip128(bounds, strides):
 
 
 class DataGenerator(DataGeneratorBase):
-    # Shares the OSGEMM/ISGEMM golden data with is-osgemm-tiled (identical arithmetic);
-    # only the on-chip layout differs, so the sbt generator name stays is-osgemm-tiled.
+    # Uses the generated data of is-osgemm-tiled, which has the same arithmetic
     APP_NAME = "is-osgemm-tiled"
 
     def __init__(self, **kwargs):
@@ -91,13 +81,12 @@ class DataGenerator(DataGeneratorBase):
         self.format("uint32_t", "IS_OSGEMM_NO_REQUANT", iosgemm_no_requant)
         dInner_tile = self.kwargs["dInner"] // self.kwargs["nb_tiles"]
         self.format("uint32_t", "dInner_tile", dInner_tile)
-        # Activation chunks run back to back (the full-layer program); each one replays the golden chunk.
+        # One activation chunk by default
         if "nb_chunks" not in self.kwargs:
             self.format("uint32_t", "nb_chunks", 1)
 
     def build_osgemm_data(self):
-        """OSGEMM (mode 3): A_os(seqLen x dModel) x B_os(dModel x dInner) = D_os(seqLen x dInner).
-        Tiles along dInner (N dimension for oscore). Prefix: M3_."""
+        """OSGEMM (mode 3, prefix M3_): D_os (seqLen x dInner) = A_os * B_os, tiled along dInner (its N axis)."""
         mode_id = 3
         assert f"M{mode_id}_OSGEMM" in self.kwargs, f"verify mode_id {mode_id} for OSGEMM"
         Mu = self.kwargs["seqLenUnroll"]
@@ -147,7 +136,6 @@ class DataGenerator(DataGeneratorBase):
         assert len_d % nb_tiles == 0
         len_b_tile = len_b // nb_tiles
         len_d_tile = len_d // nb_tiles
-        # skip-128 layout requires every DMA'd buffer to be a whole number of 128 B blocks.
         for nm, ln in (("a", len_a), ("b_tile", len_b_tile), ("d_tile", len_d_tile)):
             assert ln % SKIP_BLOCK == 0, f"OSGEMM {nm} length {ln} not a multiple of {SKIP_BLOCK}"
 
@@ -162,8 +150,7 @@ class DataGenerator(DataGeneratorBase):
         self.build_mode(mode_id, streamers, scalars=scalars, test_data=test_data, tests=tests)
 
     def build_isgemm_data(self):
-        """ISGEMM (mode 4): A_is(seqLen x dInner) x B_is(dInner x dModel) + C = D_is(seqLen x dModel).
-        Tiles along dInner (K dimension for iscore, accumulating). Prefix: M4_."""
+        """ISGEMM (mode 4, prefix M4_): D_is (seqLen x dModel) = C + A_is * B_is, tiled along dInner (its K axis)."""
         mode_id = 4
         assert f"M{mode_id}_ISGEMM" in self.kwargs, f"verify mode_id {mode_id} for ISGEMM"
         assert "M5_ISGEMM_NO_REQUANT" in self.kwargs
@@ -216,7 +203,6 @@ class DataGenerator(DataGeneratorBase):
         assert len_b % nb_tiles == 0
         len_a_tile = len_a // nb_tiles
         len_b_tile = len_b // nb_tiles
-        # skip-128 layout requires every DMA'd buffer to be a whole number of 128 B blocks.
         for nm, ln in (("a_tile", len_a_tile), ("b_tile", len_b_tile), ("cd", len_cd)):
             assert ln % SKIP_BLOCK == 0, f"ISGEMM {nm} length {ln} not a multiple of {SKIP_BLOCK}"
 

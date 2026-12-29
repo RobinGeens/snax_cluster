@@ -3,10 +3,7 @@
 //
 // Author: Robin Geens <robin.geens@kuleuven.be>
 //
-// P1-tiled-D = Phase 1 of the Mamba main in isolation, dInner-tiled and double-buffered.
-// conv_out (= x for P2) is staged through L3; iscore_out_P1 (= dt+BC) stays FULL in TCDM and
-// accumulates the IS-core psum in place (NO_REQUANT tiles, final tile requants+transposes).
-// Dataflow: docs/dataflow/04_mamba_main.md (Phase 1 of main-tiled). Reuses main-tiled's data.
+// Phase 1 of main-tiled in isolation. See docs/dataflow/04_mamba_main.md "Phase and core isolation apps".
 
 #include "helper.c"
 #include "snax-simbacore-lib.h"
@@ -14,7 +11,7 @@
 int test_phase1_tiled() {
     int err = 0;
 
-    // L3 staging for conv_out. Reserve 16 KiB at the L3 base to skip putc_buffer.
+    // L3 buffer for conv_out, behind the reserved putc_buffer region
     static uint8_t* ptr_conv_out_l3 = NULL;
     if (snrt_global_core_idx() == 0) {
         (void)snrt_l3alloc(16 * 1024);
@@ -30,7 +27,7 @@ int test_phase1_tiled() {
 #define _ALIGN64(p) ((uint8_t*)(((uintptr_t)(p) + 63u) & ~(uintptr_t)63u))
     uint8_t* pingpong_base_ptr = _ALIGN64(ptr_iscore_out_P1 + M1_length_iscore_out);
 
-    // ---- Phase 1 ping-pong slots. Last entry (conv_out_tile) is the W1 destination.
+    // ---- Phase 1 ping-pong slots
     uint8_t* ptr_oscore_weight_P1[2] = {
         pingpong_base_ptr,
         _ALIGN64(pingpong_base_ptr + M1_length_oscore_weight_tile),
@@ -53,7 +50,7 @@ int test_phase1_tiled() {
     };
 #undef _ALIGN64
 
-    const uint32_t K_i               = M1_dInner_tile / dInnerUnroll;  // K-steps per DMA tile
+    const uint32_t K_i               = M1_dInner_tile / dInnerUnroll;  // K-steps per tile
     uint32_t start_cycles            = 0;
     uint32_t simbacore_cycles_phase1 = 0;
 
@@ -70,7 +67,7 @@ int test_phase1_tiled() {
         set_simbacore_csr(M28_PHASE1_NO_REQUANT, seqLen, dModel, M1_dInner_tile, dtRank, xProjDim);
     }
 
-    // Preload non-tiled inputs: oscore_in (full); iscore bias into the psum buffer (where R13 reads).
+    // Load the full inputs, the bias into the psum buffer
     if (snrt_is_dm_core()) {
         snrt_dma_start_1d(ptr_oscore_in, M1_oscore_in, M1_length_oscore_in);
         snrt_dma_start_1d(ptr_iscore_out_P1, M1_iscore_bias, M1_length_iscore_out);
@@ -82,7 +79,7 @@ int test_phase1_tiled() {
     for (uint32_t i = 0; i < nb_tiles + 2; i++) {
         int buf = i % 2;
 
-        // Stage I: load next tile's data
+        // Stage I: load the next tile
         if (i < nb_tiles && snrt_is_dm_core()) {
             snrt_dma_start_1d(ptr_oscore_weight_P1[buf], M1_oscore_weight + i * M1_length_oscore_weight_tile,
                               M1_length_oscore_weight_tile);
@@ -94,12 +91,12 @@ int test_phase1_tiled() {
                               M1_length_iscore_weight_tile);
         }
 
-        // Stage II: compute tile
+        // Stage II: compute the tile
         if (i >= 1 && i <= nb_tiles && snrt_global_core_idx() == 0) {
             uint32_t tile      = i - 1;
             bool is_final_tile = (tile == nb_tiles - 1);
 
-            // Final tile flips MODE so HW's isCoreOutIsFinal applies requant + bank-transpose.
+            // Only the final tile requantises and transposes
             if (is_final_tile) write_csr(MODE, M1_PHASE1);
             _set_streamer_start();
             _set_simbacore_start();
@@ -119,7 +116,7 @@ int test_phase1_tiled() {
             simbacore_cycles_phase1 += read_simbacore_perf_counter();
         }
 
-        // Stage III: spill this tile's conv_out to L3 (3-stage pipeline: load / compute / spill)
+        // Stage III: spill conv_out
         if (i >= 2 && snrt_is_dm_core()) {
             uint32_t spill_tile = i - 2;
             int sbuf            = spill_tile % 2;

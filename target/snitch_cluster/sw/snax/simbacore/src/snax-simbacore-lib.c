@@ -29,7 +29,6 @@ void start_simbacore_and_streamers(bool R10_en, uint32_t R10_start_cnt, bool R11
     }
 }
 
-// Stall until Streamer and GEMM accelerator finish
 void wait_simbacore_and_streamer() {
 #ifdef VERBOSE
     printf("[%d cc] Waiting for SimbaCore to finish...\r\n", snrt_mcycle());
@@ -38,23 +37,21 @@ void wait_simbacore_and_streamer() {
     write_csr(SIMBACORE_START, 0);
     write_csr(DELAYED_START_READER_10, 0);
     write_csr(DELAYED_START_READER_11, 0);
-    while (read_csr(SIMBACORE_BUSY));  // 1185 = 0x4a1
+    while (read_csr(SIMBACORE_BUSY));
 #ifdef VERBOSE
     printf("[%d cc] SimbaCore has finished. Waiting for Streamers...\r\n", snrt_mcycle());
 #endif
-    while (read_csr(STREAMER_BUSY_CSR));  // 1177 = 0x499
+    while (read_csr(STREAMER_BUSY_CSR));
 #ifdef VERBOSE
     printf("[%d cc] Streamers and SimbaCore have finished\r\n", snrt_mcycle());
 #endif
 }
 
-// Read performance counter of the Streamer, a read-only CSR
 uint32_t read_streamer_perf_counter() {
     uint32_t perf_counter = read_csr(STREAMER_PERFORMANCE_COUNTER_CSR);
     return perf_counter;
 }
 
-// Read performance counter of GEMM, a read-only CSR
 uint32_t read_simbacore_perf_counter() {
     uint32_t perf_counter = read_csr(SIMBACORE_PERFORMANCE_COUNTER);
     return perf_counter;
@@ -131,7 +128,7 @@ uint32_t check_result_all_u16(uint16_t* output, uint16_t* output_golden, int32_t
     return err;
 }
 
-// Check some samples of ther result to speed up verification
+// Check some samples of the result to speed up verification
 uint32_t check_result_sample_verbose(uint8_t* output, uint8_t* output_golden, int32_t* sample_indices,
                                      int32_t test_sample_count, const char* tensor_name, bool verbose) {
     uint32_t err = 0;
@@ -201,9 +198,7 @@ uint32_t check_result_sample_swz(const uint8_t* output, const uint8_t* output_go
     return err;
 }
 
-// Initialize cycle counter (call once at program start)
 void init_cycle_counter(void) {
-    // Reset and start the cycle counter
     snrt_reset_perf_counter(SNRT_PERF_CNT0);
     snrt_start_perf_counter(SNRT_PERF_CNT0, SNRT_PERF_CNT_CYCLES, 0);
 }

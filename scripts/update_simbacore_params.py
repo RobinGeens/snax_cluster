@@ -10,7 +10,6 @@ from pathlib import Path
 import subprocess
 from typing import Dict
 
-# Use pathlib for cleaner path handling
 
 try:
     chisel_ssm_path = subprocess.check_output(["bender", "path", "chisel-ssm"], text=True).strip()
