@@ -1,7 +1,6 @@
 // Copyright 2026 KU Leuven. memsim — SimWorld: data movement, timing and checks.
 // Model: target/snitch_cluster/sim/docs/memsim.md.
 #pragma once
-#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <unordered_set>

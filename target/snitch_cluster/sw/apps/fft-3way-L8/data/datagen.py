@@ -99,7 +99,7 @@ class DataGenerator(DataGeneratorBase):
             L3t = l3_tile
         Lt = L1 * L2 * L3t
         # The reorder in front of gemm2 needs the m2 values in one block of seqLenUnroll
-        assert L2 <= seqLenUnroll, f"L2 ({L2}) must be <= seqLenUnroll ({seqLenUnroll})"
+        assert L2 <= seqLenUnroll, f"L2 ({L2}) must be <= seqLenUnroll ({seqLenUnroll}); see note above"
         N_1 = dM * L2 * L3t
         N_2 = dM * L1 * L3t
         N_3 = dM * L1 * L2

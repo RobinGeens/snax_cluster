@@ -107,6 +107,9 @@ int burner() {
                             (uint32_t)ptr_x, (uint32_t)ptr_A, (uint32_t)ptr_BC, (uint32_t)ptr_D,          //
                             (uint32_t)ptr_y, (uint32_t)ptr_iscore_weight_P2, (uint32_t)ptr_iscore_out_P2);
 
+        // Wait for the zero padding of the isCore's Phase 1 output (half of its beats), which BUSY does not cover
+        for (uint32_t t = snrt_mcycle(); snrt_mcycle() - t < seqLen / seqLenUnroll * xProjDim / 2;);
+
         set_simbacore_csr(CORE_BURNER_MODE | M2_PHASE2, seqLen, dModel, dInner, dtRank, dModel);
         // Start only SimbaCore, not the streamers
         _set_simbacore_start();

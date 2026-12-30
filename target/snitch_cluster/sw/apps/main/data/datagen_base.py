@@ -71,7 +71,9 @@ class DataGeneratorBase(ABC):
         return "\n".join(self.lines_params + self.lines_data)
 
     def format(self, type: str, var_name: str, value: int):
-        self.lines_params.append("static const " + format_scalar_definition(type, var_name, value))
+        # `used` keeps the name in the ELF, where memsim reads some parameters
+        definition = format_scalar_definition(type, var_name, value)
+        self.lines_params.append(f"static const __attribute__((used)) {definition}")
 
     def format_int(self, value: int):
         """Format `value` as integer. The name will be the variable name in the caller's scope."""

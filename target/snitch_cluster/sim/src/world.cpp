@@ -874,7 +874,8 @@ void SimWorld::advance_to(uint64_t t) {
         append_fifo(engine_.result().fifo, accel_start_);
         if (std::getenv("MEMSIM_ENGDBG")) {
             const auto& rr = engine_.result();
-            std::fprintf(stderr, "  [ENGDONE] busy=%llu osc_end=%lu suc(%lu..%lu) isc(%lu..%lu) | suc_span=%d isc_tail=%d\n",
+            std::fprintf(stderr, "  [ENGDONE] busy=%llu osc_end=%lu suc(%lu..%lu) isc(%lu..%lu) | "
+                         "suc_span=%d isc_tail=%d\n",
                          (unsigned long long)rr.busy, rr.osc_end, rr.suc_start, rr.suc_end, rr.isc_start, rr.isc_end,
                          (int)rr.suc_end - (int)rr.suc_start, (int)rr.isc_end - (int)rr.suc_end);
             if (!rr.r10_fire.empty()) {

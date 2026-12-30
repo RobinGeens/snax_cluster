@@ -56,9 +56,6 @@ Launch 1 computes in FP8: the result is rounded to FP8 and then widened to BF16.
 at the same point. An FP8 and a BF16 beat hold different numbers of elements, so the two launches
 have different bounds and each one writes the full streamer program.
 
-**At least two output tiles.** An OSGEMM launch in front of a SIMD launch must compute
-`N = dInner/24 ≥ 2` output tiles.
-
 ## 6.3 `einfft`
 
 Un-tiled. The inputs of both layers, the expanded biases and the outputs stay in TCDM for all 4
@@ -78,10 +75,9 @@ out_A = x_re · [W_re | W_im] = [rr | ri]
 out_B = x_im · [W_re | W_im] = [ir | ii]
 ```
 
-A launch computes the output tiles of two matmuls, so it has the two that §6.2 asks for even when a
-weight tile is a single one. The only constraint is that `nb_tiles` divides `dPerB/24`. Weights and
-outputs both have `N` as their outermost axis, so the tile of `W_im` sits right behind that of `W_re`,
-and each half of `out_A` and `out_B` is a complete ConvFormat matrix for the fuse.
+The only constraint is that `nb_tiles` divides `dPerB/24`. Weights and outputs both have `N` as their
+outermost axis, so the tile of `W_im` sits right behind that of `W_re`, and each half of `out_A` and
+`out_B` is a complete ConvFormat matrix for the fuse.
 
 **Fuse per tile.** The fuse of a tile runs right after its two OSGEMMs, so the matmul outputs, the
 BF16 staging buffer and the outputs hold one tile. The floor of the footprint is the activations and
@@ -123,8 +119,6 @@ Each core reads its own copy of the activations and weights, in its own layout.
 - The program is not tiled, so all buffers of a branch are resident. `dInner` is the output axis of
   the OS-core and the reduction axis of the IS-core, so an N-tile of one side would be a K-tile of
   the other.
-- `dModel ≥ 192`, for the two output tiles of §6.2. The two matmuls of a core do not share an
-  activation, so they cannot be paired as in §6.4.
 - `seqLen ≥ 32`. With a single block of 16 tokens, the narrowing launch reads the psum in the wrong
   order.
 

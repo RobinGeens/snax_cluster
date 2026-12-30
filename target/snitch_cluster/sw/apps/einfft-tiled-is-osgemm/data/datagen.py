@@ -108,7 +108,6 @@ class DataGenerator(DataGeneratorBase):
         M = seqLen // Mu
         K_os = dPerB
         N_os = dPerB // Nu                       # output tiles
-        assert N_os >= 2, f"OSGEMM needs N = dPerB/Nu = {N_os} >= 2; raise dModel"
         downsized_K = int(K_os / b_downsize_factor)
         assert downsized_K == K_os / b_downsize_factor
 

@@ -56,7 +56,6 @@ int burner() {
     snrt_cluster_hw_barrier();
 
     uint32_t start_cycles            = 0;
-    uint32_t start_mcycle            = 0;  // Snitch mcycle for timing
     uint32_t simbacore_cycles_phase1 = 0;
     if (snrt_global_core_idx() == 0) {
         printf("\nStarting program: Burner (Phase1 and Phase2)\n\n");
@@ -100,8 +99,6 @@ int burner() {
 
     // Call compute core
     if (snrt_global_core_idx() == 0) {
-        uint32_t start_cycles_phase2 = snrt_mcycle();
-
         set_streamer_phase2((uint32_t)ptr_oscore_in, (uint32_t)ptr_oscore_weight_P2,                      //
                             (uint32_t)ptr_z, (uint32_t)ptr_dt_in,                                         //
                             (uint32_t)ptr_dt_weight_1, (uint32_t)ptr_dt_weight_2, (uint32_t)ptr_dt_bias,  //
